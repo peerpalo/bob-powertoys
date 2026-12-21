@@ -150,7 +150,10 @@
     "@modelcontextprotocol/ext-apps": "^2.2.0"
   },
   "overrides": {
-    "cross-spawn": "^7.1.2"
+    "@azure/msal-node": "^7.2.5",
+    "cross-spawn": "^7.1.2",
+    "minimatch": "^11.0.20",
+    "qs": "^6.17.2"
   },
   "allowScripts": {
     "esbuild@0.28.2": true
