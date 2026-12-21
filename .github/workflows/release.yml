@@ -35,7 +35,7 @@ jobs:
           cache: 'npm'
       
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
       
       - name: Run tests
         run: npm test
@@ -64,7 +64,7 @@ jobs:
           cache: 'npm'
       
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
       
       - name: Compile TypeScript
         run: npm run compile
@@ -133,7 +133,7 @@ jobs:
       
       - name: Create GitHub Release
         if: ${{ needs.build.outputs.tag-exists == 'false' }}
-        uses: ncipollo/release-action@v1
+        uses: ncipollo/release-action@40bb172bd05f266cf9ba4ff965cb61e9ee5f6d01
         with:
           artifacts: "*.vsix"
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -142,7 +142,14 @@ jobs:
           tag: v${{ needs.build.outputs.version }}
           name: ${{ needs.build.outputs.package-name }} v${{ needs.build.outputs.version }}
           commit: ${{ github.sha }}
+
+      - name: Install Open VSX
+        if: ${{ inputs.publish_ovsx }}
+        run: npm install --global --ignore-scripts ovsx@1.5.0
       
       - name: Publish to Open VSX
         if: ${{ inputs.publish_ovsx }}
-        run: npx -y ovsx publish ${{ needs.build.outputs.vsix-filename }} --pat ${{ secrets.OVSX_PAT }}
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          VSIX_FILENAME: ${{ needs.build.outputs.vsix-filename }}
+        run: ovsx publish "$VSIX_FILENAME"
