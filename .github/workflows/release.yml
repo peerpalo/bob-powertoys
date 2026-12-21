@@ -142,10 +142,14 @@ jobs:
           tag: v${{ needs.build.outputs.version }}
           name: ${{ needs.build.outputs.package-name }} v${{ needs.build.outputs.version }}
           commit: ${{ github.sha }}
+
+      - name: Install Open VSX
+        if: ${{ inputs.publish_ovsx }}
+        run: npm install --global --ignore-scripts ovsx@1.5.0
       
       - name: Publish to Open VSX
         if: ${{ inputs.publish_ovsx }}
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
           VSIX_FILENAME: ${{ needs.build.outputs.vsix-filename }}
-        run: npx -y ovsx publish "$VSIX_FILENAME"
+        run: ovsx publish "$VSIX_FILENAME"
