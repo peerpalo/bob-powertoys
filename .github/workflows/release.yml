@@ -133,7 +133,7 @@ jobs:
       
       - name: Create GitHub Release
         if: ${{ needs.build.outputs.tag-exists == 'false' }}
-        uses: ncipollo/release-action@40bb172bd05f266cf9ba4ff965cb61e9ee5f6d01
+        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd
         with:
           artifacts: "*.vsix"
           token: ${{ secrets.GITHUB_TOKEN }}
