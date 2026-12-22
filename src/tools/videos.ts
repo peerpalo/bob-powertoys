@@ -182,7 +182,7 @@ export class ReadVideoFileTool {
         const result = await execFileAsync(FFMPEG, ['-i', resolvedPath, '-f', 'null', '-'], { timeout: 30_000 })
           .catch((e: any) => ({ stderr: e.stderr ?? '' })) as { stderr: string };
         const m = result.stderr.match(/Duration:\s*(\d+):(\d+):([\d.]+)/);
-        if (m) { duration = parseInt(m[1]) * 3600 + parseInt(m[2]) * 60 + parseFloat(m[3]); }
+        if (m) { duration = Number.parseInt(m[1]) * 3600 + Number.parseInt(m[2]) * 60 + Number.parseFloat(m[3]); }
       } catch { /* leave duration = 0 */ }
 
       const fps = duration > 0
