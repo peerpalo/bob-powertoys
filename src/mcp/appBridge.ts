@@ -75,8 +75,18 @@ function relayStart(config: BridgeConfig): void {
   const bridge = new AppBridge(null, config.hostInfo, config.capabilities as any, { hostContext: config.hostContext as any });
 
   window.addEventListener('message', (event: MessageEvent) => {
-    // Only accept messages from the extension host (parent), not from the
-    // sandboxed View iframe (which uses its own PostMessageTransport channel).
+    // Origin check: the VS Code webview harness (outer vscode-webview:// frame,
+    // same-origin with this document) is the ONLY legitimate sender here — it
+    // re-posts extension-host messages into this document with
+    // targetOrigin = its own origin. The sandboxed View iframe has an opaque
+    // "null" origin (no allow-same-origin), and popups it opens or cross-origin
+    // frames it embeds (allow-popups / frame-src https: are granted) have
+    // foreign origins — all of which could otherwise forge relay messages
+    // (fake tool results, resolved RPCs) past a source-only check.
+    if (event.origin !== window.location.origin) { return; }
+    // Belt and braces: also refuse anything sourced from the View iframe
+    // itself, so a future regression that adds allow-same-origin to its
+    // sandbox cannot make its messages pass as host messages.
     if (event.source === frame.contentWindow) { return; }
     const data = event.data as RelayMessage;
     if (!data || data.__bobPtBridge !== true) { return; }
