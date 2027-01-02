@@ -352,7 +352,8 @@ function findChatTarget(): ChatTarget | undefined {
   for (const wc of webContents.getAllWebContents()) {
     try {
       if (wc.isDestroyed()) { continue; }
-      const url = wc.getURL().replace(/[?#].*$/, '');
+      // split (not a /.*$/ regex) — bounded work, no backtracking on long URLs
+      const url = wc.getURL().split(/[?#]/, 1)[0];
       if (!url.includes('bob-desktop') || !url.endsWith('index.html')) { continue; }
       const win = wc.getOwnerBrowserWindow();
       if (!win || win.isDestroyed() || !win.contentView) { continue; }

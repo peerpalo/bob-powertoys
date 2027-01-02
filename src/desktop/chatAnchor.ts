@@ -217,8 +217,8 @@ function start(api: DesktopApi): void {
   function contentBox(el: HTMLElement): { x: number; width: number } {
     const r = el.getBoundingClientRect();
     const style = window.getComputedStyle(el);
-    const pl = parseFloat(style.paddingLeft) || 0;
-    const pr = parseFloat(style.paddingRight) || 0;
+    const pl = Number.parseFloat(style.paddingLeft) || 0;
+    const pr = Number.parseFloat(style.paddingRight) || 0;
     return { x: Math.round(r.left + pl), width: Math.round(el.clientWidth - pl - pr) };
   }
 

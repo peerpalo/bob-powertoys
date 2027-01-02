@@ -67,7 +67,7 @@ export function activate(context: vscode.ExtensionContext) {
   // logged, never fatal. See src/desktop/injector.ts. Experimental — and toggling the
   // setting needs a Bob restart: the injection happens once at activation, and an
   // already-injected loader stays in the main process until the app exits.
-  if (desktopEnabled()) { injectDesktopLoader(context); }
+  if (desktopEnabled()) { void injectDesktopLoader(context); }
 
   // One-time wipe of stale globalState from older versions. Fire-and-forget, but it starts here so it
   // runs before restoreTasks() reads that state.

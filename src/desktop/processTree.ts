@@ -28,12 +28,13 @@ export type ProcessMap = Map<number, ProcInfo>;
 export function parsePsTable(text: string): ProcessMap {
   const map: ProcessMap = new Map();
   for (const line of text.split('\n')) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+    // greedy name capture + trim — the lazy (.+?)\s*$ form backtracks super-linearly
+    const m = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line);
     if (!m) { continue; }
     const pid = Number(m[1]);
     const ppid = Number(m[2]);
     if (!Number.isInteger(pid) || !Number.isInteger(ppid) || pid <= 0) { continue; }
-    map.set(pid, { pid, ppid, name: m[3] });
+    map.set(pid, { pid, ppid, name: m[3].trim() });
   }
   return map;
 }

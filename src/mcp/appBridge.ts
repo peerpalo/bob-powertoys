@@ -129,12 +129,16 @@ function relayStart(config: BridgeConfig): void {
     }
 
     if (data.kind === 'command') {
-      // Host → View lifecycle commands, invoked on the AppBridge.
+      // Host → View lifecycle commands, invoked on the AppBridge. Each promise
+      // ends with .catch: the surrounding try/catch cannot see async rejections.
+      const dispatch = (p: Promise<unknown> | undefined | void): void => {
+        Promise.resolve(p).catch(e => console.error('[MCP Apps bridge] command failed:', e));
+      };
       try {
-        if (data.cmd === 'tool-input') { void bridge.sendToolInput(data.params as any); }
-        else if (data.cmd === 'tool-result') { void bridge.sendToolResult(data.params as any); }
-        else if (data.cmd === 'tool-cancelled') { void bridge.sendToolCancelled(data.params as any); }
-        else if (data.cmd === 'teardown') { void bridge.teardownResource({}).catch(() => { /* best effort */ }); }
+        if (data.cmd === 'tool-input') { dispatch(bridge.sendToolInput(data.params as any)); }
+        else if (data.cmd === 'tool-result') { dispatch(bridge.sendToolResult(data.params as any)); }
+        else if (data.cmd === 'tool-cancelled') { dispatch(bridge.sendToolCancelled(data.params as any)); }
+        else if (data.cmd === 'teardown') { dispatch(bridge.teardownResource({})); }
       } catch (e) {
         console.error('[MCP Apps bridge] command failed:', e);
       }
