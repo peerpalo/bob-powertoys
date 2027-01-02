@@ -4,5 +4,7 @@ node_modules
 *.vsix
 .DS_Store
 *.log
+.vitest
+coverage
 
 # Made with Bob

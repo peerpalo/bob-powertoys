@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as nodePath from 'path';
-import { registerWorkspaceTools } from '../src/tools/workspace.js';
-import { registerTaskManager } from '../src/utils.js';
-import { workspace } from './__mocks__/vscode.js';
+import { registerWorkspaceTools } from '../../src/tools/workspace.js';
+import { registerTaskManager } from '../../src/utils.js';
+import { workspace } from '../__mocks__/vscode.js';
 
 // The list_workspace_folders tool, the prompt injection and the multi-root
 // sandbox patch are all gated by the same condition: a multi-root workspace

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { normaliseWorkspacePath, paramsToSchema, isAreaEnabled, forceFirstParty } from '../src/utils.js';
 import { mockConfig } from './__mocks__/vscode.js';
 
@@ -270,3 +270,155 @@ describe('forceFirstParty', () => {
   });
 });
 
+// ─── taskManager lifecycle & lookup ──────────────────────────────────────────
+// These functions keep module-private state (_cachedTaskManager,
+// _firstPartyPatched), so each test below re-imports a fresh module
+// instance via vi.resetModules() + dynamic import.
+async function freshUtils() {
+  vi.resetModules();
+  return import('../src/utils.js');
+}
+
+afterEach(() => {
+  // the registerTaskManager retry test enables fake timers — always restore,
+  // even when a test fails midway. (No mockConfig cleanup needed: the
+  // desktopEnabled test isolates itself via vi.resetModules(), so its
+  // mutation lands on a throwaway mock instance.)
+  vi.useRealTimers();
+});
+
+describe('extractTaskManager', () => {
+  it('captures the taskManager from Bob\'s _chatManagers via the find patch', async () => {
+    const { extractTaskManager } = await freshUtils();
+    const fakeTm = { openTask: () => {} };
+    const chatManagers = [{ view: { isPanel: false }, taskManager: fakeTm }];
+    const bobExports = {
+      setChatContent: () => {
+        // mimic Bob: _chatManagers.find(...) — the patched find captures the array
+        chatManagers.find(e => e.view?.isPanel === false);
+      },
+    };
+    expect(extractTaskManager(bobExports)).toBe(fakeTm);
+    // the patch is removed afterwards
+    expect((Array.prototype as any).find).toBe(Array.prototype.find);
+  });
+
+  it('returns null when no chat managers exist yet', async () => {
+    const { extractTaskManager } = await freshUtils();
+    const bobExports = { setChatContent: () => { ['not', 'managers'].find(() => true); } };
+    expect(extractTaskManager(bobExports)).toBeNull();
+  });
+});
+
+describe('registerTaskManager', () => {
+  it('resolves via the public API and caches the instance', async () => {
+    const { registerTaskManager, getTaskManager } = await freshUtils();
+    const fakeTm = { marker: 'public' };
+    await registerTaskManager({ taskManager: fakeTm });
+    expect(getTaskManager()).toBe(fakeTm);
+  });
+
+  it('resolves via the internal hack', async () => {
+    const { registerTaskManager, getTaskManager } = await freshUtils();
+    const fakeTm = { marker: 'hack' };
+    const bobExports = {
+      setChatContent: () => { [{ taskManager: fakeTm }].find(() => true); },
+    };
+    await registerTaskManager(bobExports);
+    expect(getTaskManager()).toBe(fakeTm);
+  });
+
+  it('retries with a delay, then throws when Bob never yields a taskManager', async () => {
+    vi.useFakeTimers();
+    const { registerTaskManager } = await freshUtils();
+    const bobExports = { setChatContent: () => { [1, 2].find(() => true); } };
+    const promise = registerTaskManager(bobExports);
+    // attach the rejection handler before flushing the retries, so the
+    // rejection is never unhandled
+    const expectation = expect(promise).rejects.toThrow('taskManager not available after all retries');
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expectation;
+  });
+});
+
+describe('findTaskChatManager', () => {
+  it('checks the active task first, then backgrounded managers, then gives up', async () => {
+    const { findTaskChatManager } = await freshUtils();
+    const active = { id: 'active' };
+    const backgrounded = { id: 'bg' };
+    expect(findTaskChatManager({ getChatManagerByTaskId: () => active }, 't')).toBe(active);
+    expect(findTaskChatManager({ getChatManagerByTaskId: () => null, getOpenChatManagerByRootTaskId: () => backgrounded }, 't')).toBe(backgrounded);
+    expect(findTaskChatManager({ getChatManagerByTaskId: () => null, getOpenChatManagerByRootTaskId: () => null }, 't')).toBeNull();
+    expect(findTaskChatManager({}, 't')).toBeNull();
+  });
+});
+
+describe('getBobTool', () => {
+  it('resolves a registered built-in tool through the task graph', async () => {
+    const utils = await freshUtils();
+    const tool = { id: 'read_file' };
+    const chatManager = { currentTask: { getTools: () => [tool] } };
+    const taskManager = { getChatManagerByTaskId: () => chatManager };
+    await utils.registerTaskManager({ taskManager });
+    expect(utils.getBobTool('task-1', 'read_file')).toBe(tool);
+  });
+
+  it('returns null at every failure point', async () => {
+    const utils = await freshUtils();
+    expect(utils.getBobTool('t', 'x')).toBeNull();                       // no cached taskManager
+
+    await utils.registerTaskManager({ taskManager: {} });                 // no chat manager
+    expect(utils.getBobTool('t', 'x')).toBeNull();
+
+    await utils.registerTaskManager({ taskManager: { getChatManagerByTaskId: () => ({}) } }); // no current task
+    expect(utils.getBobTool('t', 'x')).toBeNull();
+
+    await utils.registerTaskManager({ taskManager: { getChatManagerByTaskId: () => ({ currentTask: { getTools: () => [] } }) } }); // tool missing
+    expect(utils.getBobTool('t', 'x')).toBeNull();
+  });
+});
+
+describe('resolveFrameId', () => {
+  it('passes through valid ids and resolves the top frame otherwise', async () => {
+    const { resolveFrameId } = await freshUtils();
+    expect(await resolveFrameId(7, async () => 1)).toBe(7);
+    expect(await resolveFrameId(undefined, async () => 42)).toBe(42);
+    expect(await resolveFrameId(0, async () => 42)).toBe(42);
+    expect(await resolveFrameId(null, async () => undefined)).toBeUndefined();
+  });
+});
+
+describe('desktopEnabled', () => {
+  it('reads bob-powertoys.desktop.enabled, defaulting to false', async () => {
+    // resetModules gives utils a FRESH vscode mock — read mockConfig from
+    // the same fresh instance the module sees
+    vi.resetModules();
+    const utils = await import('../src/utils.js');
+    const { mockConfig } = await import('./__mocks__/vscode.js');
+    expect(utils.desktopEnabled()).toBe(false);
+    mockConfig['bob-powertoys.desktop.enabled'] = true;
+    expect(utils.desktopEnabled()).toBe(true);
+  });
+});
+
+describe('resolveOpenFilePath', () => {
+  const folders = [
+    { name: 'backend', uri: { fsPath: '/ws/backend' } },
+    { name: 'frontend', uri: { fsPath: '/ws/frontend' } },
+  ];
+
+  it('leaves absolute paths and non-matching relatives unchanged', async () => {
+    const { resolveOpenFilePath } = await freshUtils();
+    expect(resolveOpenFilePath('C:\\abs\\file.ts', folders)).toBe('C:\\abs\\file.ts');
+    expect(resolveOpenFilePath('./other/x.ts', folders)).toBe('./other/x.ts');
+    expect(resolveOpenFilePath('', folders)).toBe('');
+  });
+
+  it('resolves ./folderName/... into that folder, including bare folder and backslashes', async () => {
+    const { resolveOpenFilePath } = await freshUtils();
+    const norm = (p: string) => p.replace(/\\/g, '/');
+    expect(norm(resolveOpenFilePath('./backend/src/a.ts', folders))).toBe('/ws/backend/src/a.ts');
+    expect(norm(resolveOpenFilePath('./frontend', folders))).toBe('/ws/frontend');
+    expect(norm(resolveOpenFilePath('./backend\\src\\a.ts', folders))).toBe('/ws/backend/src/a.ts');
+  });
+});

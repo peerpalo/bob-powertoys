@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { getBreakpointOwner } from './tools/breakpoints.js';
-import { getTaskManager, findTaskChatManager, logger } from './utils.js';
+import { getTaskManager, findTaskChatManager } from './utils.js';
+import { logger } from './logger.js';
 
 /**
  * Shared debug adapter state and tracking

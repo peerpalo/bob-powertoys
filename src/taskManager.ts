@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
-import { getTaskManager, logger } from './utils.js';
+import { getTaskManager } from './utils.js';
+import { logger } from './logger.js';
 import { EXTENSION_ID } from './consts.js';
 
 // Keys are suffixed with the workspace folder path so tasks from different

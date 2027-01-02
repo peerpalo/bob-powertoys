@@ -2,7 +2,7 @@
   "name": "bob-powertoys",
   "displayName": "PowerToys for Bob",
   "description": "Enhanced development tools for IBM Bob: debugging, terminal access, multi-root workspace support, and quality-of-life improvements.",
-  "version": "0.10.3",
+  "version": "0.11.0",
   "icon": "assets/icon.png",
   "license": "MIT",
   "publisher": "peerpalo",
@@ -121,6 +121,12 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Experimental: act as an **MCP Apps** host. When a tool from an MCP server declares a `ui://` resource, its interactive UI opens in a side panel instead of being discarded. Changes take effect on the next Bob turn."
+        },
+        "bob-powertoys.desktop.enabled": {
+          "order": 7,
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Experimental: load the PowerToys into this app's main process, where **Bob Desktop** runs. At startup the extension activates the process's Node inspector (localhost only), imports the loader, and the inspector is closed again. No application files are modified. The loader uses the same settings as everything else. Requires restarting Bob to take effect. Leave disabled (default) to run Bob Desktop completely stock."
         }
       }
     }
@@ -132,6 +138,7 @@
     "lint": "eslint src",
     "lint:fix": "eslint src --fix",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "watch": "node esbuild.js --watch",
     "test:watch": "vitest"
   },
@@ -140,9 +147,11 @@
     "@types/vscode": "^1.110.0",
     "@typescript-eslint/eslint-plugin": "^8.77.0",
     "@typescript-eslint/parser": "^8.77.0",
+    "@vitest/coverage-v8": "^5.1.2",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
     "eslint": "^10.17.0",
+    "happy-dom": "^21.0.4",
     "typescript": "^6.0.3",
     "vitest": "^5.1.2"
   },

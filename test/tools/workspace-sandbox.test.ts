@@ -6,7 +6,7 @@ import {
   resolveLikeBob,
   shouldStripFilePathUsage,
   rewriteSecondaryRelativePath,
-} from '../src/tools/workspace.js';
+} from '../../src/tools/workspace.js';
 
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();

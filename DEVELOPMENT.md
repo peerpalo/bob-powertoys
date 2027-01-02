@@ -7,15 +7,29 @@ bob-powertoys/
 ├── src/
 │   ├── extension.ts              # Extension entry point and lifecycle
 │   ├── consts.ts                 # Shared constants (IDs, display names, command names)
+│   ├── logger.ts                 # The one logger (debug/log/warn/error, minimum level via BOB_POWERTOYS_LOG_LEVEL): console mirror everywhere; the app's Electron main process also appends severity-tagged lines to ~/.bob/powertoys/desktop.log — imported unchanged by the extension host and the desktop bundle
 │   ├── taskManager.ts            # Task commands, last-task persistence
 │   ├── debugAdapter.ts           # Centralized debug adapter tracker
 │   ├── utils.ts                  # Shared utilities: taskManager access, frame resolution, forceFirstParty
 │   ├── mcp/
-│   │   ├── clientHook.ts         # Early hook on Bob's per-root MCPClient; listeners: share.ts, rawResults.ts
+│   │   ├── clientHook.ts         # Early hook on Bob's per-root MCPClient; listeners: share.ts, rawResults.ts, desktop/mcpApps.ts
 │   │   ├── share.ts              # Shares MCP sessions across workspace roots (see "MCP session sharing")
-│   │   ├── rawResults.ts         # Records raw MCP tool results (structuredContent/_meta) for the MCP Apps host
-│   │   ├── apps.ts               # Experimental MCP Apps host: ui:// views in a side panel (see "MCP Apps host")
-│   │   └── appBridge.ts          # Browser bundle for the app panel: official AppBridge + relay (built to out/mcp/appBridge.js)
+│   │   ├── rawResults.ts         # Records raw MCP tool results (structuredContent/_meta) for the IDE MCP Apps host
+│   │   ├── appShared.ts          # MCP Apps shared core: metadata helpers, sandbox/CSP policies, panel document (both hosts)
+│   │   ├── appRelay.ts           # MCP Apps shared relay: app registry, tool-input/tool-result ordering, request dispatch
+│   │   ├── apps.ts               # IDE MCP Apps host: ui:// views in a side panel (see "MCP Apps host")
+│   │   └── appBridge.ts          # Browser bundle for the app panels: official AppBridge + relay (built to out/mcp/appBridge.js)
+│   ├── desktop/                  # Bob Desktop injection (see "Bob Desktop injection")
+│   │   ├── desktop.ts            # The desktop bundle entry (out/desktop.js): dispatches ONE file into THREE roles
+│   │   ├── role.ts               # Pure role detection for desktop.ts (anchor/loader/preload/inert) — unit-tested
+│   │   ├── injector.ts           # Extension-host side: find the main process, open its inspector, load the bundle
+│   │   ├── processTree.ts        # Cross-platform process table + main-process discovery (ps / PowerShell)
+│   │   ├── loader.ts             # Main-process role: composition root running INSIDE the main process
+│   │   ├── mcpApps.ts            # MCP Apps host role: inline panels in the desktop chat (see "MCP Apps host")
+│   │   ├── appPanelPreload.ts    # Preload role: bridge transport for the panel views
+│   │   ├── chatAnchor.ts         # Browser-script role: anchors inline apps under their tool entries in the chat
+│   │   ├── settings.ts           # JSONC-tolerant reader for the shared User/settings.json
+│   │   └── electron.d.ts         # Ambient types for the 'electron' subset the bundle uses
 │   └── tools/                    # Individual tool modules
 │       ├── workspace.ts          # Multi-root workspace support: list_workspace_folders + sandbox patch + prompt injection + webview patch
 │       ├── videos.ts             # Video frame extraction (1 tool: read_video_file)
@@ -50,8 +64,10 @@ bob-powertoys/
 npm install
 ```
 
-### Build
+### Test & Build
 ```bash
+npm run test             # run the test suite
+npm run test:coverage    # test suite + coverage (v8 provider)
 npm run compile          # one-shot build
 npm run typecheck        # type-check without emitting
 npm run lint             # lint src/
@@ -81,7 +97,67 @@ npm run watch            # watch mode (background)
 [PowerToys for Bob] Saving last task: <taskId>
 [PowerToys for Bob] Restoring last task: <taskId>
 [PowerToys for Bob] Successfully registered 26 tools with Bob
+[PowerToys for Bob] desktop: loader injected into the app main process (pid …)
 ```
+
+Desktop-side features log to `~/.bob/powertoys/desktop.log` (the main process has no Output channel; the extension host mirrors to the console/Developer Tools) — key lines:
+
+```
+… MCP Apps: desktop host installed (MCP sessions hooked; ui:// tool calls render inline in the chat, window fallback)
+… MCP Apps: captured MCP session for server "sheet-music" (1 total)
+… MCP Apps: chat found (webContents 12); 1 MCP session(s) captured
+… MCP Apps: opened inline "play-sheet-music" from server "sheet-music" (ui://…, 757704 chars)
+… MCP Apps: inline app 15 anchored to entry #0 ("Ran Play Sheet Music (sheet-music)")
+```
+
+Verbose diagnostics: `logger.debug(...)` records are dropped by default — start Bob with `BOB_POWERTOYS_LOG_LEVEL=debug` in the environment to see them (in both processes; `warn`/`error` raise the minimum and silence the chatty levels).
+
+---
+
+## Unit Tests and Coverage
+
+The suite runs on [vitest](https://vitest.dev) with the v8 coverage provider.
+
+### Layout and mocks
+
+Tests mirror the source tree: `test/<dir>/<module>.test.ts` tests `src/<dir>/<module>.ts` (e.g. `test/mcp/appRelay.test.ts` → `src/mcp/appRelay.ts`). Two hand-rolled mocks in `test/__mocks__/` are aliased onto the bare module ids in `vitest.config.mjs`, so source files import them transparently:
+
+- **`vscode.ts`** — the API surface the extension host uses. Tests steer it through:
+  - `mockConfig` (a plain record backing `workspace.getConfiguration().get()`),
+  - `extensions.__installed` (fake extensions for `getExtension()` — the tests install a fake `IBM.bob-code`),
+  - `__records` (created webview panels, commands, status bar items, information messages — panels expose `__msgListeners`/`__posted` to simulate the bridge),
+  - the global `__bobPtTestMessageAnswer` (what `showInformationMessage` resolves to).
+- **`electron.ts`** — a functional harness for the desktop host: `BrowserWindow`/`WebContentsView` own recording webContents (`__sent`, `__loadedUrl`, `__executedSources`), `ipcMain.on` and `protocol.handle` capture their handlers in `__records` for direct invocation, `webContents.getAllWebContents()` returns everything created so far, and `__makeWebContents(extra)` builds custom ones (e.g. a fake chat renderer). The globals `__bobPtTestUserData` (a directory whose `User/settings.json` the settings reader picks up) and `__bobPtTestDialogResponse` (the `dialog.showMessageBox` answer) survive `vi.resetModules()`.
+
+### Running
+
+```bash
+npm test                # whole suite
+npm run test:watch      # watch mode
+npm run test:coverage   # suite + coverage (text report + coverage/lcov.info)
+```
+
+### Coverage
+
+- Provider `v8` with `all: true` — files never imported by any test still appear in the report, and `.d.ts` files are excluded.
+- Reporters: `text` for the terminal, `lcov` into `coverage/lcov.info`.
+- Target: **New Code (required ≥ 80%)** — code touched by a change must hold that bar; new files from their first line.
+
+### Conventions
+
+- **One test file per source file.** When a module grows a new concern, extend its test file instead of starting an unmoored one.
+- **Module-private state** (`_cachedTaskManager`, relay registries, …): re-import a fresh instance with `vi.resetModules()` + dynamic `import()` — see `freshUtils()` in `test/utils.test.ts` and the `fresh()` helpers in the host tests. Configure mocks *after* the reset, through the same dynamic import the module under test uses, so both share the fresh instance.
+- **Time-dependent paths** (retry loops, watchdogs, inspector waits): `vi.useFakeTimers()` + `await vi.advanceTimersByTimeAsync(ms)` — see `test/desktop/injector.test.ts` and the chat-watchdog test in `test/desktop/mcpApps.test.ts`.
+- **Fire-and-forget async flows** (hooks that kick off work without awaiting it): assert with `vi.waitFor(() => expect(...))`.
+- **Browser-role code** (`chatAnchor.ts`, `appBridge.ts`): the pragma `// @vitest-environment happy-dom` at the top of the test file. happy-dom's `getComputedStyle` does not reflect inline styles and its rects are all-zero — mock `window.getComputedStyle` and install per-element `getBoundingClientRect` overrides; a synchronous `requestAnimationFrame` stub makes rect reports deterministic. Full examples: `test/desktop/chatAnchor.test.ts`, `test/mcp/appBridge.test.ts`.
+- **The client hook** (`src/mcp/clientHook.ts`): installed by `installDesktopMcpApps()`; tests trigger it by creating `{ serversByKey: new Map(), scopeRoot, client: undefined }`, assigning `startupComplete = true` (hooks the registry) and then `client = fakeClient` (fires the listeners). The `'client' in this` check requires the property to *exist* — declare it as `undefined`.
+- **Assertions on log lines**: the logger mirrors to `console.log/warn/error` — spy on the console method and match with `expect(spy.mock.calls.some(c => String(c[0]).includes('…'))).toBe(true)` (the `logged()` helpers in the test files).
+
+### What is deliberately not unit-tested
+
+- `src/desktop/desktop.ts` — the dispatcher's three role `require()`s only resolve inside the esbuild bundle; the role *decision* lives in `src/desktop/role.ts` (100%, see `test/desktop/role.test.ts`).
+- `src/desktop/electron.d.ts` — ambient types.
+- The real WebSocket/inspector and process-table plumbing — `injector.ts`'s tests fake `fetch`/`WebSocket`/`processTree` and drive the CDP protocol shape instead.
 
 ---
 
@@ -243,6 +319,7 @@ resolveFrameId(frameId, resolveTopFrame): Promise<number|undefined>
 normaliseWorkspacePath(filePath: string): string    // normalises user-supplied relative paths for vscode.Uri.joinPath
 resolveOpenFilePath(filePath, folders): string      // resolves ./folderName/... webview click paths to absolute
 isAreaEnabled(area: string): boolean                // reads bob-powertoys.tools.{area}.enabled from VS Code config; default true
+desktopEnabled(): boolean                           // reads bob-powertoys.desktop.enabled (default false); gates the desktop injection in extension.ts — toggling needs a Bob restart
 ```
 
 ---
@@ -647,11 +724,60 @@ The warning above is still logged after a successful override: it is emitted fro
 
 **Caveats**: this depends on Bob internals (`hasEntitlement` using `.includes`, `'review'` being first-party) and may break silently after a Bob update. It also bypasses an apparently intentional restriction on stock Bob; treat it as unsupported.
 
+### Bob Desktop injection (experimental)
+
+Bob Desktop is not a separate application. Its renderer and runtime (`resources/app/bob-desktop/`) are embedded in the same executable as the IDE: the IDE's main process (`out/mainImpl.js`, `BobDesktopMainService.createRuntime()`) dynamically imports `bob-desktop/main/runtime.mjs` and calls `createBobDesktopRuntime({ embedded: true })` — the whole desktop harness runs inside the **Electron main process**. That process has no extension host, so the normal extension mechanisms cannot reach it; PowerToys bridges the gap with a loader delivered at extension activation.
+
+#### The delivery problem
+
+The extension host cannot execute code in the main process (by VS Code design). The alternatives were investigated and ruled out:
+
+- **`NODE_OPTIONS=--require` with a custom launcher** — rejected empirically: Electron answers `Most NODE_OPTIONs are not supported in packaged apps` and drops the option (verified against the packaged executable).
+- **Modifying application files** (prepending an import to `runtime.mjs`, or patching the launcher method in `mainImpl.js`) — works, but rejected as a matter of design: the extension never touches the vendor installation.
+- **`import()` from inspector-evaluated code** — blocked by Node: `A dynamic import callback was not specified`.
+
+#### The injection flow
+
+1. **Find the main process** — `process.env.VSCODE_PID` (the main process stamps it into every child's environment), validated against the process table; fallback: the app-looking ancestors of the extension host, topmost first. Cross-platform process table: `ps -axo pid=,ppid=,comm=` (macOS/Linux) and PowerShell `Get-CimInstance Win32_Process` (Windows) — [`src/desktop/processTree.ts`](src/desktop/processTree.ts).
+2. **Activate its inspector** — `process._debugProcess(pid)` (POSIX fallback: `SIGUSR1`). On Windows against the Electron main this *delivers the signal and then throws* ("The parameter is incorrect") — the throw is deliberately treated as non-fatal; the inspector ports (`127.0.0.1:9229–9238`) are always probed afterwards. An inspector already listening for another process is recognised (the identity expression reports `process.pid`) and skipped, never reused.
+3. **Verify the target** — over the inspector WebSocket (`Runtime.evaluate`): the process must report `process.type === 'browser'` (the Electron main; helpers and the shared process are never imported into), and the loader must not be present yet (marker check).
+4. **Deliver the bundle** — `process.mainModule.require(<extension>/out/desktop.js)`: the main process boots through a CJS entry whose `require` accepts absolute paths and resolves `electron` as a builtin. (Dynamic `import()` is kept in the injection expression as a fallback.)
+5. **Idempotence and cleanup** — the loader sets `globalThis.__bobPtDesktopLoader`; later activations re-open the inspector, find the marker and skip. The loader closes the inspector (`node:inspector` `close()`) about two seconds after load, so the injection door shuts behind itself.
+
+#### The desktop bundle — one file, three roles
+
+Everything that runs on the desktop side is **ONE artifact**: `out/desktop.js`, built by esbuild.js from the entry [`src/desktop/desktop.ts`](src/desktop/desktop.ts) (CJS, `electron` external, `vscode` forbidden). The entry is a runtime dispatcher — the same file serves three roles, decided by the environment it finds itself in:
+
+| Role | Where it runs | Dispatch signal | Module |
+|---|---|---|---|
+| Loader / composition root | the app's Electron main process (via `process.mainModule.require`) | `require('electron')` exposes `app` | [`src/desktop/loader.ts`](src/desktop/loader.ts) |
+| Panel preload | our panel views (`webPreferences.preload` points at the same file) | `require('electron')` exposes `contextBridge` | [`src/desktop/appPanelPreload.ts`](src/desktop/appPanelPreload.ts) |
+| Chat anchor controller | the chat renderer's main world, injected as source text via `webContents.executeJavaScript` (not subject to the page CSP) | `typeof module === 'undefined'` | [`src/desktop/chatAnchor.ts`](src/desktop/chatAnchor.ts) |
+
+This survives bundling because the entry is written in CJS style with each role behind a `require()` **inside its branch**: esbuild turns those into lazy module wrappers invoked exactly there, so the node/electron builtins referenced by the loader (`node:inspector`, `node:fs`, …) are never executed in the browser role, and the bundle emits no top-level `module.exports`. Any other context (plain Node, unexpected host) is inert — `require('electron')` throws, is caught, and no branch runs. (The dispatch signal is `module`, not `require`, because narrowing `typeof require !== 'function'` makes the negative branch untypeable in TS.)
+
+The loader role is a **composition root only**: activate the desktop features, set the marker, close the inspector. Features plug in as one line each and live in their own modules; they read the SAME settings the extension reads (`<userData>/User/settings.json`, JSONC-tolerant, mtime-cached — [`src/desktop/settings.ts`](src/desktop/settings.ts)) and log through the shared [`src/logger.ts`](src/logger.ts) to `~/.bob/powertoys/desktop.log`.
+
+#### Key Bob internals relied on (desktop injection)
+
+| Internal | What it is / why we rely on it |
+|---|---|
+| `mainImpl.js` `BobDesktopMainService.createRuntime()` | The desktop runtime is an ESM module dynamically imported INTO the IDE main process — one injection point covers the desktop however it was opened (command, title bar, startup). |
+| `process.mainModule` | The main process's CJS entry — its `require` is the delivery vehicle for the loader. |
+| `VSCODE_PID` | Stamped by the main process into every child's environment — primary discovery of the main-process PID. |
+| `openFirstWindow` / `restoreLastSession` (mainImpl.js) | Decide whether a workbench window (→ extension host → injection) exists at all: sessions restore as "both" (desktop + IDE) or "alone" (desktop only, injection deferred until an IDE window opens). |
+
+#### Timing constraints
+
+Injection happens at extension activation, which is inherently after application startup. Opening the desktop from a running IDE guarantees the bundle is in place before the desktop boots; the "open desktop first" startup mode may boot the desktop before any extension activates, in which case injection lands when the first IDE window opens — features with late-binding hooks pick up from that moment, while features whose targets capture references at construction time need the bundle in place before the desktop creates them. A desktop-only session that never opens an IDE window stays completely stock (documented gap). A closely-related race affects the MCP Apps host specifically — see "The MCP race" under [MCP Apps host](#mcp-apps-host-experimental).
+
+Tests: [`test/desktop/settings.test.ts`](test/desktop/settings.test.ts), [`test/desktop/processTree.test.ts`](test/desktop/processTree.test.ts), [`test/desktop/injector.test.ts`](test/desktop/injector.test.ts) — settings parsing, process-table parsing, candidate selection, injector expressions.
+
 ### MCP session sharing
 
 Bob's `McpHub` keeps one registry (`workspaceRegistries`, keyed by workspace root) and one `MCPClient` per root. At startup the runtime does `Promise.all(workspaces.map(initWorkspace))`, so every global server in `~/.bob/settings/mcp.json` is started once per folder. `resolveServerConfigForWorkspace` adds `roots: [<this folder>]` and expands `${workspaceFolder}`, so Bob cannot assume two roots run the same server. In a 5-folder workspace a single global OAuth server logs `[mcp-use] info: Authentication required` five times.
 
-[`src/mcp/share.ts`](src/mcp/share.ts) makes roots whose server config is identical share one session. It has to run **before** Bob starts MCP, and that happens during Bob's own activation. The `McpHub` is not reachable that early, so it hooks objects Bob creates per root instead of the hub. That hook lives in [`src/mcp/clientHook.ts`](src/mcp/clientHook.ts) and is generic: listeners registered with `onMcpClient()` receive every `MCPClient` Bob creates (share.ts and rawResults.ts are the two users).
+[`src/mcp/share.ts`](src/mcp/share.ts) makes roots whose server config is identical share one session. It has to run **before** Bob starts MCP, and that happens during Bob's own activation. The `McpHub` is not reachable that early, so it hooks objects Bob creates per root instead of the hub. That hook lives in [`src/mcp/clientHook.ts`](src/mcp/clientHook.ts) and is generic: listeners registered with `onMcpClient()` receive every `MCPClient` Bob creates (share.ts and rawResults.ts in the extension host; the desktop MCP Apps host installs the same hook in the Electron main process, where the desktop harness runs its own copy of the same McpHub).
 
 1. **`installMcpShare()`** is the first call in `activate()`, before `bobExtension.activate()`, and always (single-root windows have only one client, so sharing is a no-op; this also means adding a second folder needs no reload). It registers `shareClient` as a listener and calls `installMcpClientHook()`, which installs an `Object.prototype` accessor for `startupComplete`. Bob's `startupForWorkspace` assigns `registry.startupComplete = true` right before it creates `registry.client`. The setter turns it back into an ordinary own property, so nothing else is affected. If the object looks like a registry (`serversByKey` is a `Map` and it has a `client` key), `registry.client` gets an accessor so every client Bob assigns is passed to the listeners with `registry.scopeRoot`.
 2. **`shareClient()`** replaces `client.createSession(name, false)`, the call Bob makes in `startServerSession`. The key is `name` plus the server config with `roots`, `errlog`, `onElicitation` and `authProvider` removed. The first root registers its pending session synchronously, so roots started in parallel join it instead of connecting. Bob then calls `session.initialize()` and loads tools per root as usual.
@@ -672,15 +798,25 @@ MCP share: "carbon-mcp" in C:\src\b reuses the session started by C:\src\a (2 ro
 - Elicitation requests go through the first root's handler.
 - Depends on Bob internals (registry shape, the `startupComplete` then `client` assignment order, `MCPClient.createSession/getServerConfig/sessions/activeSessions`). If the hook fails, Bob falls back to one session per root.
 - **Activation order is the weak point.** Bob activates on `onStartupFinished` and starts MCP inside its own `activate()`. `installMcpShare()` only helps if our extension has activated first, and VS Code gives no ordering guarantee between two extensions on the same event. `activationEvents` lists `workspaceContains:**` (fires when a non-empty workspace opens, before `onStartupFinished`) plus `onStartupFinished` as a fallback. Verified on a multi-root workspace: only one `starts a new session` line per server. That is an observation, not a guarantee. If several `starts a new session` lines ever appear for the same server, we lost the race.
-- Tests: [`test/mcpShare.test.ts`](test/mcpShare.test.ts).
+- Tests: [`test/mcp/share.test.ts`](test/mcp/share.test.ts).
 
 ### MCP Apps host (experimental)
 
 The host side of the [MCP Apps spec](https://github.com/modelcontextprotocol/ext-apps) (SEP-1865, version `2026-01-26`, extension id `io.modelcontextprotocol/ui`) is implemented on top of **the official SDK** plus Bob's MCP plumbing. Bob has no native support (zero `ui://` / `text/html;profile=mcp-app` occurrences in its bundle; its chat webview is a closed React bundle that cannot host iframes).
 
-The protocol layer is **not** hand-rolled: `AppBridge` from `@modelcontextprotocol/ext-apps/app-bridge` (bundled by `esbuild.js` into `out/mcp/appBridge.js`, entry [`src/mcp/appBridge.ts`](src/mcp/appBridge.ts)) runs inside the panel webview and speaks the full MCP Apps wire protocol (`ui/initialize` handshake, `tool-input`/`tool-result` notifications, request routing, teardown, size changes, `ui/download-file`, `sampling/createMessage`, …). It is constructed without an MCP client (`new AppBridge(null, …)`) so every server interaction can be routed through Bob. [`src/mcp/apps.ts`](src/mcp/apps.ts) is the extension-host half: Bob integration + a thin request/response relay (`acquireVsCodeApi()` postMessages tagged `__bobPtBridge`) between the SDK handlers and Bob's tool instances.
+The host is split into a **shared core** and two environment halves — the IDE host ([`src/mcp/apps.ts`](src/mcp/apps.ts): panels are VS Code webview panels, tool calls proxied through Bob's live tool instances) and the **Bob Desktop host** ([`src/desktop/mcpApps.ts`](src/desktop/mcpApps.ts): panels render INLINE in the desktop chat, tool calls proxied directly on the captured MCP session).
 
-#### Spec → implementation map
+#### Shared core (both hosts)
+
+- [`src/mcp/appShared.ts`](src/mcp/appShared.ts) — environment-neutral (importable from the extension host AND the desktop bundle): the relay wire types, the pure metadata helpers (`toolUiResourceUri`, `callableByApp`, `extractStructuredContent`, `rawToParams`, `normalizeArgs`), the View iframe sandbox/CSP policies, and `buildAppPanelDocument()` — the host document every panel loads. `cspFromResourceMeta()` builds the View CSP from the spec's structured `_meta.ui.csp` declaration (used by the desktop host, which can read `_meta`; the IDE host falls back to the permissive default).
+- [`src/mcp/appRelay.ts`](src/mcp/appRelay.ts) — the protocol state machine every host runs: the app registry, the spec's ordering rules (`tool-input` exactly once after the View's `initialized`, then `tool-result`; results that arrive earlier are buffered and flushed right after `tool-input`), and the full request/notify dispatch. Hosts implement only the `McpAppRelayTarget` adapter (`callTool`, `readResource`, `listResources`, `listResourceTemplates`, `openLink`, `sendToChat`, …).
+- [`src/mcp/appBridge.ts`](src/mcp/appBridge.ts) — **ONE browser bundle** (`out/mcp/appBridge.js`) for both hosts: the official `AppBridge` + `PostMessageTransport` (`ui/initialize` handshake, `tool-input`/`tool-result` notifications, request routing, teardown, size changes, `ui/download-file`, …), constructed without an MCP client (`new AppBridge(null, …)`) so every server interaction is routed through the host. The bridge picks its transport at runtime: `acquireVsCodeApi()` in the IDE webview, the desktop preload's `window.__bobPtDesktopBridge` in panel views.
+
+#### IDE host
+
+[`src/mcp/apps.ts`](src/mcp/apps.ts) is the extension-host half: Bob integration (source hooks, tool instances, chat manager) on top of the shared core, plus the `acquireVsCodeApi()` relay. The protocol layer is **not** hand-rolled — see the shared core above.
+
+##### Spec → implementation map (IDE)
 
 | Spec requirement | Implementation |
 |---|---|
@@ -695,7 +831,7 @@ The protocol layer is **not** hand-rolled: `AppBridge` from `@modelcontextprotoc
 | `ui/message` | best-effort `chatManager.handleInputMessage` via `findTaskChatManager` |
 | Host context (theme, display mode, toolInfo) | `ui/initialize` response built from `vscode.window.activeColorTheme`, panel mode, and the tool definition |
 
-#### Key Bob internals relied on
+#### Key Bob internals relied on (IDE host)
 
 - `onToolWillExecute(env, toolId, args)` fires before MCP tool execution and can return `undefined` to let the call proceed — our capture point for tool input.
 - `onToolDidExecute(env, toolId, args, meta)` (`handleToolResult` in extension.js) fires with `{...toolMetadata, taskId}` — our capture point for completion.
@@ -703,16 +839,41 @@ The protocol layer is **not** hand-rolled: `AppBridge` from `@modelcontextprotoc
 - To get the real result, [`src/mcp/rawResults.ts`](src/mcp/rawResults.ts) wraps `callTool` on every session Bob creates (via `clientHook.ts`, installed by `installMcpCapture()` when `bob-powertoys.mcpApps.enabled` is on at activation — reload the window after enabling) and keeps the last 5 results per server. `deliverToolResult()` and `proxyToolCall()` take the matching raw result (`takeRawResult(server, tool, args)`) and fall back to the flattened text when none was recorded.
 - `read_mcp_resource` pushes `JSON.stringify({contents: [{uri, mimeType, text}]})` — the resource HTML is cleanly parseable, but the contents' `_meta` (CSP domains) is dropped.
 
+#### Bob Desktop host (inline in the chat)
+
+The desktop harness runs in the same Electron main process the desktop bundle is injected into — and bundles the **SAME MCP layer** as the IDE extension: the same `McpHub` (per-root `workspaceRegistries`, the `startupComplete` → `client` assignment). That is what makes the sharing work: the SAME client hook ([`src/mcp/clientHook.ts`](src/mcp/clientHook.ts), no environment imports) captures the desktop's MCP clients, and the SAME shared core runs the protocol. [`src/desktop/mcpApps.ts`](src/desktop/mcpApps.ts) is the desktop half.
+
+Key differences from the IDE host:
+
+- **The session API is positional.** The objects `createSession()` returns are thin forwarders to Bob's connector, whose methods are `callTool(name, args)`, `readResource(uri)`, `listTools()` → a tool **array**, `listAllResources()` → `{resources}`, `listResourceTemplates()` — NOT the raw SDK client's params-object API (`callTool({name, arguments})`, …). The IDE's rawResults.ts wraps `callTool` positionally for the same reason.
+- **Detection wraps `session.callTool`** instead of `source.onToolWillExecute` (the desktop's source registry is closure-scoped, unreachable from the bundle). After a harness call resolves, the cached tool definitions are checked for a `ui://` resource. Approval is already settled by the desktop's permission engine before the session is called, so any call we see was approved.
+- **No flattening**: `tools/call`, `resources/read` and listings are proxied **directly on the captured session**, so `structuredContent`/`_meta` reach the View intact — and the resource's `_meta.ui.csp` declaration is honoured via `cspFromResourceMeta()` (the IDE host cannot do this yet: `read_mcp_resource` drops `_meta`).
+
+##### Panels — inline in the conversation
+
+The chat renderer's CSP (`default-src 'self'; script-src 'self'`) blocks foreign iframes (srcdoc iframes inherit it; foreign URLs fall under `default-src`), so the app runs in a **`WebContentsView`** — its own webContents, no CSP involvement; the same trick VS Code webviews use — positioned over a placeholder `<div>` anchored under the tool entry. A standalone `BrowserWindow` is the fallback when no chat renderer can be found. Panel views load the same `bobpt://panel/<id>/` host document as the window fallback (same preload role, same `out/mcp/appBridge.js`), served from memory by a private `bobpt://` protocol that also serves the bridge bundle.
+
+- **The chat window is a `BaseWindow`, not a `BrowserWindow`.** The runtime builds `new BaseWindow(…)` with the chat renderer in a `WebContentsView` child — the window has no `webContents` of its own. `findChatTarget()` therefore resolves from the other direction: `webContents.getAllWebContents()` → URL match on `…/bob-desktop/renderer/index.html` (miniBob excluded) → `getOwnerBrowserWindow()` → the chat view among `contentView.children` (whose bounds convert the placeholder's viewport-relative rect into window coordinates).
+- **The anchor controller** (the bundle's browser role, injected via `executeJavaScript` — CSP-exempt) keeps one placeholder per tool **invocation** under its entry. Entries are matched by their EXACT label — `Ran/Running/Error from {Title Cased tool} ({server})`, rendered by `resolveToolLabel` + `qti` on a `font-medium` span, deduplicated by entry box — because assistant prose merely mentioning the tool ("…I ran play sheet music…") and the footer's RunningTools strip (the same label text, but outside the scroll area) both contain the name and sit below the entry. Each invocation **claims an entry ordinal** (document order) and waits for its entry to render before anchoring — a repeated call adds a NEW app under the NEW entry and leaves previous apps under theirs (relay key `server:tool#n`; capped at 5 live inline apps, each being a renderer process). Re-anchors after React re-renders target the same ordinal; if the DOM shows fewer entries than claimed (chat switched), the claim count resets.
+- **The reported rect** is decoupled from the placeholder's box: vertical extent from the placeholder (where the space is reserved), left edge at the anchored entry's tool icon, right edge at the chat's message column, bottom clamped at the chat input — a WebContentsView is composited ABOVE the page, so clipping is the only z-order tool. Reports are re-sent on scroll/resize/DOM mutations/`ResizeObserver`/a 1s heartbeat (rAF-throttled).
+- **Transport**: panel views use the bundle's preload role (`window.__bobPtDesktopBridge` over ipc); the anchor controller piggybacks on the desktop's `app:message` ipc channel with the private `__bobPtChatApp` type — both the runtime's `RendererConnection` and the React app's `ElectronPlatform` dispatch via per-type handler maps with no default, so unknown types are silent no-ops on both sides.
+
+##### The MCP race (and its watchdog)
+
+The client hook only sees MCP clients created **after** the bundle lands. A desktop window auto-restored at app start races extension activation and can boot its MCP first — tool calls are then invisible and the failure would be SILENT. A watchdog polls for the chat renderer, wraps its `send` (all chat updates flow through it) and makes the failure loud: it logs the chat + captured-session state once per chat webContents, and warns (throttled) when an MCP tool call flies by with zero captured sessions. Recovery works because a fresh workspace registry re-fires the client hook (`removeWorkspace` deletes the registry; `getOrCreateWorkspaceRegistry` creates a fresh object whose `startupComplete` assignment triggers the hook): **open a different folder in the desktop**, or restart Bob with the desktop window closed and reopen it from the IDE. Note that merely closing the desktop window while IDE windows exist only HIDES it (`hideOnClose`) — the runtime and its MCP clients persist.
+
 #### Known limitations / TODOs
 
 - **Capability negotiation**: Bob's MCP client does not advertise `io.modelcontextprotocol/ui` during initialize, so strictly conforming servers may omit `_meta.ui`. Servers that always include it (most of the current ecosystem) work. A fix would require patching the session initialize request.
-- **CSP**: the app iframe uses a permissive default CSP because the resource `_meta.ui.csp` is dropped by `read_mcp_resource`. Phase 2: read resources directly on the MCP session (needs session access via `clientHook.ts`) to preserve `_meta`. `script-src` includes `blob:` and `worker-src blob: https:` is set explicitly, otherwise Cesium-style Views cannot start their web workers.
+- **CSP**: the IDE host uses the permissive default CSP because the resource's `_meta.ui.csp` is dropped by `read_mcp_resource` — reading resources directly on the session there is still open (the DESKTOP host already does this and honours the declaration via `cspFromResourceMeta()`). `script-src` includes `blob:` and `worker-src blob: https:` is set explicitly, otherwise Cesium-style Views cannot start their web workers.
 - **`visibility: ["app"]` tools are not hidden from the model** (Bob does not filter them) — we enforce visibility only for View-initiated calls.
 - `ui/update-model-context` is stored but not yet surfaced to the model in the next turn.
 - `ui/notifications/tool-input-partial` and `tool-cancelled` are not sent.
-- One panel per `(taskId, toolId)`; a repeated call replaces the previous panel.
+- **IDE**: one panel per `(taskId, toolId)`; a repeated call replaces the previous panel. **Desktop**: one app per invocation (`server:tool#n`, capped at 5 live inline apps); a repeated call adds a new one under the new entry.
+- **Desktop `ui/message` is declined** — the desktop's chat manager is closure-scoped in the runtime, unreachable from the bundle. The `download-file` request is declined on both hosts.
+- **Desktop MCP race**: a desktop auto-restored at app start can boot its MCP before the bundle lands (see "The MCP race" above) — loud via the watchdog, recoverable without a restart.
 
-Gated on `bob-powertoys.mcpApps.enabled` (default `false`, read at call time, except the raw-result capture hook, which is installed at activation and needs a window reload; inert unless an Apps server is configured). Tests: [`test/mcp/apps.test.ts`](test/mcp/apps.test.ts).
+Gated on `bob-powertoys.mcpApps.enabled` (default `false`) — the SAME setting gates both hosts. IDE: read at call time, except the raw-result capture hook, which is installed at activation and needs a window reload. Desktop: read at injection time (the client hook must precede the desktop's MCP startup, so enabling the setting later needs an app restart). Tests: [`test/mcp/apps.test.ts`](test/mcp/apps.test.ts).
 
 ### Internal Data Structures
 
@@ -939,7 +1100,7 @@ Both wraps are generic (they resolve `this.id` at call time), so one prototype w
 
 #### Decision logic
 
-The pure functions `shouldStripFilePathUsage(params, args, env, folders)`, `resolveLikeBob()`, `isInsideDir()` and `rewriteSecondaryRelativePath()` are exported for testability (see [`test/workspace-sandbox.test.ts`](test/workspace-sandbox.test.ts)):
+The pure functions `shouldStripFilePathUsage(params, args, env, folders)`, `resolveLikeBob()`, `isInsideDir()` and `rewriteSecondaryRelativePath()` are exported for testability (see [`test/tools/workspace-sandbox.test.ts`](test/tools/workspace-sandbox.test.ts)):
 
 - Paths resolve exactly like Bob's `vs()`: a leading `~` expands to the home directory, then `path.resolve(env.workspace, value)`.
 - The strip only fires when **every** provided `filePath` value is inside a workspace folder; any genuinely-outside value keeps the whole call native.
@@ -956,7 +1117,7 @@ All wraps check `isMultiRoot()` **at call time**, so adding a folder takes effec
 - Mode `fileRegex` restrictions and the `isBobHomeWrite` flag are driven by the same `filePath`-tagged values; while a strip is active for a call, those checks see no paths. Home-write is protected explicitly (see above); mode file-regex restrictions are skipped for in-workspace secondary-folder paths (niche, accepted).
 - Depends on Bob internals: `recordToolCallArguments` on the Task prototype, class-method `getParameters` on the built-in tools, `env.id` being the task id. If the shapes change, the wraps are never installed (or become pass-through) and Bob falls back to its native single-root behavior — logged as a warning.
 
-The install path is covered by [`test/workspace-gating.test.ts`](test/workspace-gating.test.ts), which drives the captured `onTurnStart` callback against fake task/tool classes and verifies both the strip (active) and the pass-through (area off).
+The install path is covered by [`test/tools/workspace-gating.test.ts`](test/tools/workspace-gating.test.ts), which drives the captured `onTurnStart` callback against fake task/tool classes and verifies both the strip (active) and the pass-through (area off).
 
 ### Last-Task Persistence
 
@@ -1130,7 +1291,8 @@ Enable or disable entire groups of tools. All default to `true`. Changes take ef
 | `bob-powertoys.tools.terminal.enabled` | 4 terminal tools |
 | `bob-powertoys.tools.video.enabled` | `read_video_file` (multi-root native: resolves secondary-folder paths itself) |
 | `bob-powertoys.tools.extensions.enabled` | `list_extensions` |
-| `bob-powertoys.mcpApps.enabled` | Experimental MCP Apps host (default `false`; see [MCP Apps host](#mcp-apps-host-experimental)) |
+| `bob-powertoys.mcpApps.enabled` | Experimental MCP Apps host, IDE + Bob Desktop (default `false`; see [MCP Apps host](#mcp-apps-host-experimental)) |
+| `bob-powertoys.desktop.enabled` | Experimental Bob Desktop injection (default `false`; needs a Bob restart to toggle; see below) |
 
 Read at call time via `isAreaEnabled(area)` in each tool's `enabled()` method — no registration-time gating, so no restart is needed (except the MCP Apps raw-result capture hook, which installs at activation and requires a window reload).
 
@@ -1143,6 +1305,22 @@ Controls when Bob is automatically notified about breakpoint hits.
 | `disabled` | Never notify Bob |
 | `bobOnly` | Only notify for breakpoints set via Bob's tools (default) |
 | `all` | Notify for all breakpoint hits |
+
+### bob-powertoys.desktop.enabled
+
+Experimental (default `false`): inject the PowerToys loader into the application's Electron main process, where the Bob Desktop harness runs (see [Bob Desktop injection](#bob-desktop-injection-experimental)). No application files are modified — the loader is delivered through the process's Node inspector and the inspector is closed again afterwards.
+
+Read once at activation via `desktopEnabled()` ([`src/utils.ts`](src/utils.ts)) and gated at the call site in `extension.ts`:
+
+```typescript
+if (desktopEnabled()) { injectDesktopLoader(context); }
+```
+
+Toggling the setting needs a **Bob restart** — in both directions:
+- **Enable**: the injection happens at extension activation. (A window reload is enough — it re-runs `activate()` while the main process stays alive — but restarting Bob is the simple rule.)
+- **Disable**: an already-injected loader (and its `globalThis.__bobPtDesktopLoader` marker) cannot be unloaded — it stays in the main process until the app exits. A reload only prevents new injections.
+
+The injected loader reads the SAME settings as everything else (`<userData>/User/settings.json`), so changes to other settings apply to the desktop side on its next read — no re-injection needed.
 
 ---
 

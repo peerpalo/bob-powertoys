@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { ReadVideoFileTool } from '../src/tools/videos.js';
+import { ReadVideoFileTool } from '../../src/tools/videos.js';
 
 // Bob's own tools show the path exactly as the model passed it (Read File {path}),
 // not just the file name. Our video tool must do the same.
