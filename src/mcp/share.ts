@@ -1,4 +1,4 @@
-import { logger } from '../utils.js';
+import { logger } from '../logger.js';
 import { onMcpClient, installMcpClientHook } from './clientHook.js';
 
 /**

@@ -1,5 +1,5 @@
 /**
- * MCP Apps support for Bob — host integration on top of the official SDK.
+ * MCP Apps support for Bob — IDE host integration on top of the official SDK.
  *
  * Bob has no native support for MCP Apps (SEP-1865, spec 2026-01-26,
  * extension id `io.modelcontextprotocol/ui`): zero occurrences of the
@@ -26,10 +26,15 @@
  *   │   - ui/message → chatManager.handleInputMessage                          │
  *   └──────────────────────────────────────────────────────────────────────────┘
  *
+ * The protocol half (relay ordering, bridge dispatch, panel document, pure
+ * metadata helpers) is shared with the Bob Desktop host in
+ * src/desktop/mcpApps.ts — see src/mcp/appShared.ts and src/mcp/appRelay.ts.
+ * This module is only the IDE/Bob glue.
+ *
  * Ordering note: the tool call and the View bootstrap (resource read, panel
  * creation, iframe load, initialize handshake) run concurrently, and the tool
  * usually finishes first. Tool results that arrive before the View sends
- * `initialized` are therefore buffered in `pendingResults` and flushed right
+ * `initialized` are therefore buffered by the shared relay and flushed right
  * after `tool-input` (spec order: tool-input, then tool-result).
  *
  * Known limitations (see DEVELOPMENT.md "MCP Apps host"):
@@ -46,36 +51,19 @@
  */
 
 import * as vscode from 'vscode';
-import { getTaskManager, findTaskChatManager, getBobTool, logger } from '../utils.js';
+import { getTaskManager, findTaskChatManager, getBobTool } from '../utils.js';
+import { logger } from '../logger.js';
 import { takeRawResult } from './rawResults.js';
+import {
+  VIEW_IFRAME_SANDBOX, VIEW_IFRAME_CSP, appKey, buildAppPanelDocument, callableByApp,
+  extractStructuredContent, normalizeArgs, rawToParams, safeJson, toolUiResourceUri,
+  type BridgeConfig,
+} from './appShared.js';
+import { McpAppRelay, type McpAppRecord, type McpAppRelayTarget } from './appRelay.js';
 
-/** Sandbox attribute for the View iframe (desktop-host path, null origin). */
-const VIEW_IFRAME_SANDBOX = 'allow-scripts allow-forms allow-popups allow-modals';
-
-/**
- * CSP for the View iframe. TODO(phase 2): derive from the resource's
- * `ui.csp` metadata once we can read `_meta` (needs direct session access —
- * Bob's read_mcp_resource drops it).
- */
-// Network sources (https:/wss:) are kept so apps can load scripts, styles and
-// assets from CDNs and connect to their own backends. form-action is locked to
-// 'none' so a rogue app can't silently POST data out via an HTML form.
-// TODO(phase 2): narrow connect-src to explicit connectDomains declared by the
-// server once _meta is readable (tracked in DEVELOPMENT.md).
-const VIEW_IFRAME_CSP = [
-  "default-src 'none'",
-  "script-src 'unsafe-inline' 'unsafe-eval' https: blob:",
-  'worker-src blob: https:',
-  "style-src 'unsafe-inline' https: data:",
-  'img-src https: data: blob:',
-  'font-src https: data:',
-  'media-src https: data: blob:',
-  'connect-src https: wss:',
-  'frame-src https:',
-  "object-src 'none'",
-  "form-action 'none'",
-  "base-uri 'self'",
-].join('; ');
+// Re-exported for tests and downstream consumers — the pure helpers now live
+// in the shared core (appShared.ts).
+export { toolUiResourceUri, callableByApp, extractStructuredContent, buildAppPanelDocument } from './appShared.js';
 
 /** How many times / how often to look for the tool message in the chat history. */
 const RESULT_LOOKUP_ATTEMPTS = 10;
@@ -86,193 +74,26 @@ export function mcpAppsEnabled(): boolean {
   return vscode.workspace.getConfiguration('bob-powertoys').get<boolean>('mcpApps.enabled', false);
 }
 
-// ─── Pure helpers (exported for tests) ────────────────────────────────────────
+// ─── IDE app records ──────────────────────────────────────────────────────────
 
-interface McpToolDefinition {
-  name?: string;
-  description?: string;
-  inputSchema?: unknown;
-  _meta?: {
-    ui?: { resourceUri?: string; visibility?: Array<'model' | 'app'> };
-    'ui/resourceUri'?: string;  // deprecated pre-GA format
-  };
-}
-
-/** Extract the `ui://` resource URI from an MCP tool definition, if any. */
-export function toolUiResourceUri(definition: unknown): string | undefined {
-  const def = definition as McpToolDefinition | undefined;
-  const uri = def?._meta?.ui?.resourceUri ?? def?._meta?.['ui/resourceUri'];
-  return typeof uri === 'string' && uri.startsWith('ui://') ? uri : undefined;
-}
-
-/** True when the tool may be called by the View (spec: visibility "app"). */
-export function callableByApp(definition: unknown): boolean {
-  const def = definition as McpToolDefinition | undefined;
-  const visibility = def?._meta?.ui?.visibility;
-  return !visibility || visibility.includes('app');
-}
-
-/**
- * Recover `structuredContent` from Bob's flattened MCP tool result text.
- *
- * `runToolWithRestart` pushes `[...textItems, JSON.stringify(structuredContent)]
- * .join('  ')` — so when structured content exists it is the LAST content
- * entry: a double-space-separated trailing JSON value. We scan the
- * double-space boundaries from the end and return the first suffix that
- * parses as a JSON object or array.
- */
-export function extractStructuredContent(flattened: string): unknown {
-  if (typeof flattened !== 'string') { return undefined; }
-  let idx = flattened.length;
-  while ((idx = flattened.lastIndexOf('  ', idx - 1)) !== -1) {
-    const candidate = flattened.slice(idx + 2);
-    if (!candidate.startsWith('{') && !candidate.startsWith('[')) { continue; }
-    try {
-      const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === 'object') { return parsed; }
-    } catch { /* not JSON — keep scanning */ }
-  }
-  return undefined;
-}
-
-/** JSON-stringify with `</script` escaped so the value can be inlined in HTML. */
-function jsonForHtml(value: unknown): string {
-  return JSON.stringify(value).replace(/<\//g, '<\\/');
-}
-
-/** Escape a string for safe use inside an HTML attribute or <title>. */
-function escapeHtmlAttr(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
-}
-
-/** Configuration embedded in the panel document for appBridge.ts. */
-export interface BridgeConfig {
-  appHtml: string;
-  hostInfo: { name: string; version: string };
-  capabilities: Record<string, unknown>;
-  hostContext: Record<string, unknown>;
-  sandbox: string;
-  csp: string;
-  /** webview.cspSource value for the host document's script-src. */
-  webviewCspSource: string;
-}
-
-/**
- * Build the WebviewPanel document that hosts one MCP App View.
- *
- * The document embeds `window.__MCP_APPS_CONFIG` and loads the bundled
- * official AppBridge (`out/mcp/appBridge.js`, resolved via
- * `webview.asWebviewUri()` by the caller). Everything protocol-related is
- * handled by the SDK; this document only bootstraps it.
- */
-// Host document CSP. The host document itself makes no network calls, but the
-// View iframe (srcdoc) inherits this policy before its own `csp` attribute
-// further restricts it — so network sources must be at least as permissive as
-// VIEW_IFRAME_CSP, otherwise the parent policy clamps the child.
-// script-src is locked to the webview origin + 'unsafe-inline' (needed for the
-// window.__MCP_APPS_CONFIG inline block); no https: wildcard for scripts here.
-const HOST_DOCUMENT_CSP = (webviewCspSource: string) => [
-  `default-src 'none'`,
-  // 'unsafe-inline' is required for the window.__MCP_APPS_CONFIG inline script block.
-  `script-src 'unsafe-inline' ${webviewCspSource}`,
-  `style-src 'unsafe-inline' https: data:`,
-  `img-src https: data: blob:`,
-  `font-src https: data:`,
-  `media-src https: data: blob:`,
-  `connect-src https: wss:`,
-  `worker-src blob: https:`,
-  `frame-src https:`,
-  `object-src 'none'`,
-  `form-action 'none'`,
-  `base-uri 'none'`,
-].join('; ');
-
-export function buildAppPanelDocument(config: BridgeConfig, bridgeScriptSrc: string, title: string): string {
-  return `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>${escapeHtmlAttr(title)}</title>
-<meta http-equiv="Content-Security-Policy" content="${escapeHtmlAttr(HOST_DOCUMENT_CSP(config.webviewCspSource))}">
-<style>
-  html, body { margin: 0; padding: 0; height: 100%; background: var(--vscode-editor-background, #fff); }
-</style>
-</head>
-<body>
-<script>window.__MCP_APPS_CONFIG = ${jsonForHtml(config)};</script>
-<script src="${escapeHtmlAttr(bridgeScriptSrc)}"></script>
-</body>
-</html>`;
-}
-
-// ─── App state ────────────────────────────────────────────────────────────────
-
-interface McpApp {
+/** IDE-specific payload kept on the shared record's `host`. */
+interface IdeAppHost {
   /** Task the tool call belongs to (env.id from onToolWillExecute). */
   taskId: string;
   /** Live task env — forwarded to Bob's MCP tools when proxying calls. */
   env: any;
   /** MCP tool id (`mcp__<server>__<tool>`). */
   toolId: string;
-  serverName: string;
-  toolName: string;
-  definition: any;
-  resourceUri: string;
-  /** Tool call arguments — sent to the View as tool-input. */
-  args: Record<string, any>;
-  /** The hosting panel. */
-  panel: vscode.WebviewPanel;
-  /** View completed the initialize handshake (tool-input was sent). */
-  viewReady: boolean;
-  /** Last ui/update-model-context payload (not yet surfaced to the model). */
-  modelContext: unknown;
-}
-
-/** taskId:toolId → app. */
-const activeApps = new Map<string, McpApp>();
-
-/**
- * taskId:toolId → tool-result params that arrived before the View was ready.
- * Flushed on the View's `initialized` notification, right after tool-input.
- */
-const pendingResults = new Map<string, { content: unknown[]; structuredContent?: unknown }>();
-
-function appKey(taskId: string, toolId: string): string {
-  return `${taskId}:${toolId}`;
-}
-
-/** JSON.stringify for logging: never throws, truncated to `max` chars. */
-function safeJson(value: unknown, max = 300): string {
-  try {
-    const s = JSON.stringify(value);
-    if (s === undefined) { return String(value); }
-    return s.length > max ? `${s.slice(0, max)}… (${s.length} chars)` : s;
-  } catch {
-    return String(value);
-  }
-}
-
-/** Tool arguments may arrive as an object or as a raw JSON string. */
-function normalizeArgs(args: unknown): Record<string, any> {
-  if (typeof args === 'string') {
-    try {
-      const parsed = JSON.parse(args);
-      return parsed && typeof parsed === 'object' ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-  return args && typeof args === 'object' ? (args as Record<string, any>) : {};
 }
 
 // ─── Registration ─────────────────────────────────────────────────────────────
 
 /**
  * Register the MCP Apps host hooks:
- *   - onToolWillExecute: detect UI-decorated tool calls, fetch the ui://
- *     resource and open the app panel (the tool itself runs normally).
+ *   - onToolWillExecute: detect UI-decorated tool calls, drop stale results.
  *   - onToolDidExecute: deliver the tool result to the View (buffered until
- *     the View is initialized).
+ *     the View is initialized) and open the app panel (the tool itself runs
+ *     normally).
  *
  * @param extensionUri  Needed to resolve the bundled bridge script.
  */
@@ -280,7 +101,7 @@ export function registerMcpApps(source: any, extensionUri: vscode.Uri): void {
   source.onToolWillExecute((env: any, toolId: string, _args: Record<string, any>) => {
     if (!mcpAppsEnabled()) { return; }
     // A new call of the same tool supersedes any stale buffered result.
-    pendingResults.delete(appKey(env?.id, toolId));
+    relay.beginToolCall(appKey(env?.id, toolId));
     if (toolId.startsWith('mcp__')) {
       logger.log(`MCP Apps: will-execute ${toolId}`);
     }
@@ -307,6 +128,37 @@ export function registerMcpApps(source: any, extensionUri: vscode.Uri): void {
   });
 }
 
+// ─── Shared relay: IDE adapter ────────────────────────────────────────────────
+
+function postToBridge(app: McpAppRecord, message: unknown): void {
+  try {
+    void app.handle?.webview.postMessage(message);
+  } catch { /* panel disposed */ }
+}
+
+const ideTarget: McpAppRelayTarget = {
+  callTool: (app, toolName, args) => proxyToolCall(app, toolName, args),
+  readResource: (app, uri) => callReadMcpResource((app.host as IdeAppHost).env, app.serverName, uri),
+  listResources: (app) => callResourceListTool((app.host as IdeAppHost).env, 'list_mcp_resources', app.serverName),
+  listResourceTemplates: (app) => callResourceListTool((app.host as IdeAppHost).env, 'list_mcp_resource_templates', app.serverName),
+  openLink: async (app, url) => {
+    const answer = await vscode.window.showInformationMessage(
+      `The MCP app "${app.toolName}" wants to open:\n${url}`,
+      { modal: true },
+      'Open',
+    );
+    if (answer !== 'Open') { throw new Error('User declined to open the link'); }
+    await vscode.env.openExternal(vscode.Uri.parse(url));
+  },
+  sendToChat: (app, text) => trySendToChat(app, text),
+  onModelContext: undefined, // stored on the record by the shared relay; not surfaced yet
+  log: (app, params) => logger.log(`MCP Apps (${app.toolName}):`, params ?? ''),
+};
+
+const relay = new McpAppRelay({ target: ideTarget, post: postToBridge, log: logger.log });
+
+// ─── Panel lifecycle ──────────────────────────────────────────────────────────
+
 /** Open an app panel when the called tool declares a ui:// resource. */
 async function maybeOpenApp(env: any, toolId: string, args: Record<string, any>, extensionUri: vscode.Uri): Promise<void> {
   const tool = getBobTool(env?.id, toolId);
@@ -331,25 +183,23 @@ async function maybeOpenApp(env: any, toolId: string, args: Record<string, any>,
   }
 
   openAppPanel({
-    taskId: env.id,
-    env,
-    toolId,
+    key: appKey(env.id, toolId),
     serverName,
     toolName,
-    definition,
     resourceUri,
+    definition,
     args: normalizeArgs(args),
-    panel: undefined as any,
+    handle: undefined as any,
+    host: { taskId: env.id, env, toolId } satisfies IdeAppHost,
     viewReady: false,
     modelContext: undefined,
   }, content.text as string, extensionUri);
 }
 
 /** Create (or replace) the panel hosting an app and wire the bridge relay. */
-function openAppPanel(app: McpApp, appHtml: string, extensionUri: vscode.Uri): void {
-  const key = appKey(app.taskId, app.toolId);
-  const existing = activeApps.get(key);
-  if (existing) { existing.panel.dispose(); }
+function openAppPanel(app: McpAppRecord, appHtml: string, extensionUri: vscode.Uri): void {
+  const existing = relay.get(app.key);
+  if (existing) { existing.handle.dispose(); }
 
   const title = `MCP App: ${app.toolName}`;
   const panel = vscode.window.createWebviewPanel(
@@ -382,140 +232,26 @@ function openAppPanel(app: McpApp, appHtml: string, extensionUri: vscode.Uri): v
   const bridgeScript = panel.webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'out', 'mcp', 'appBridge.js'));
   panel.webview.html = buildAppPanelDocument(config, bridgeScript.toString(), title);
 
-  app.panel = panel;
-  activeApps.set(key, app);
+  app.handle = panel;
+  relay.register(app);
 
   panel.webview.onDidReceiveMessage((data: any) => {
-    if (!data || data.__bobPtBridge !== true) { return; }
-    try {
-      if (data.kind === 'request') {
-        handleRelayRequest(app, data.method, data.params).then(
-          (result) => postToBridge(app, { __bobPtBridge: true, kind: 'response', id: data.id, result }),
-          (err) => postToBridge(app, {
-            __bobPtBridge: true, kind: 'response', id: data.id,
-            error: String((err as any)?.message ?? err),
-          }),
-        );
-      } else if (data.kind === 'notify') {
-        handleRelayNotify(app, data.method, data.params);
-      }
-    } catch (e) {
-      if (data.kind === 'request') {
-        postToBridge(app, { __bobPtBridge: true, kind: 'response', id: data.id, error: String(e) });
-      }
-    }
+    relay.handleBridgeMessage(app, data);
   });
 
   panel.onDidDispose(() => {
-    if (activeApps.get(key) === app) {
-      activeApps.delete(key);
-      pendingResults.delete(key);
-    }
+    relay.forget(app);
   });
 
   logger.log(`MCP Apps: opened "${app.toolName}" from server "${app.serverName}" (${app.resourceUri}, ${appHtml.length} chars)`);
 }
 
-/** Send a relay message to the bridge inside the panel webview. */
-function postToBridge(app: McpApp, message: unknown): void {
-  try {
-    void app.panel?.webview.postMessage(message);
-  } catch { /* panel disposed */ }
-}
-
-// ─── Bridge relay: webview (AppBridge handlers) → extension host ──────────────
-
-async function handleRelayRequest(app: McpApp, method: string, params: any): Promise<any> {
-  switch (method) {
-    case 'tools/call':
-      return proxyToolCall(app, params?.name, params?.arguments ?? {});
-
-    case 'resources/read': {
-      if (typeof params?.uri !== 'string') { throw new Error('uri is required'); }
-      return callReadMcpResource(app.env, app.serverName, params.uri);
-    }
-
-    case 'resources/list':
-      return callResourceListTool(app.env, 'list_mcp_resources', app.serverName);
-
-    case 'resources/templates/list':
-      return callResourceListTool(app.env, 'list_mcp_resource_templates', app.serverName);
-
-    case 'open-link': {
-      const url = params?.url;
-      if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) { throw new Error('Invalid URL'); }
-      const answer = await vscode.window.showInformationMessage(
-        `The MCP app "${app.toolName}" wants to open:\n${url}`,
-        { modal: true },
-        'Open',
-      );
-      if (answer !== 'Open') { throw new Error('User declined to open the link'); }
-      await vscode.env.openExternal(vscode.Uri.parse(url));
-      return {};
-    }
-
-    case 'message': {
-      const text = params?.content?.text;
-      if (typeof text !== 'string') { throw new Error('Invalid message format'); }
-      return trySendToChat(app, text) ? {} : Promise.reject(new Error('Message sending denied'));
-    }
-
-    case 'update-model-context':
-      app.modelContext = params;
-      return {};
-
-    case 'download-file':
-      throw new Error('File downloads are not supported by this host yet');
-
-    default:
-      throw new Error(`Unsupported bridge method: ${method}`);
-  }
-}
-
-function handleRelayNotify(app: McpApp, method: string, params: any): void {
-  switch (method) {
-    case 'initialized': {
-      // Spec: tool-input is sent exactly once, after the initialize handshake,
-      // followed by tool-result once the tool call has completed.
-      app.viewReady = true;
-      logger.log(`MCP Apps (${app.toolName}): View initialized, sending tool-input`, {
-        keys: Object.keys(app.args),
-        preview: safeJson(app.args, 300),
-      });
-      postToBridge(app, { __bobPtBridge: true, kind: 'command', cmd: 'tool-input', params: { arguments: app.args } });
-
-      // The tool usually finishes before the View is ready: flush the buffered result.
-      const key = appKey(app.taskId, app.toolId);
-      const pending = pendingResults.get(key);
-      if (pending) {
-        pendingResults.delete(key);
-        logger.log(`MCP Apps (${app.toolName}): flushing buffered tool-result`);
-        postToBridge(app, { __bobPtBridge: true, kind: 'command', cmd: 'tool-result', params: pending });
-      }
-      break;
-    }
-
-    case 'log':
-      logger.log(`MCP Apps (${app.toolName}):`, params ?? '');
-      break;
-
-    default:
-      break;
-  }
-}
-
 // ─── Host → View: tool result delivery ────────────────────────────────────────
 
 /**
- * Deliver the completed tool call's result to the View as tool-result.
- *
- * If the View is not ready yet (or the panel has not even been created, since
- * the ui:// resource is still being fetched) the result is buffered and sent
- * when the View reports `initialized`.
- */
-/**
- * Returns true if the tool call was cancelled (user rejected), false otherwise.
- * When false, the result has been buffered or sent to the View.
+ * Read the completed tool call's result and hand it to the shared relay as
+ * tool-result (buffered there until the View is ready). Returns true when the
+ * call was cancelled (user rejected) so the caller skips opening the panel.
  */
 async function deliverToolResult(env: any, toolId: string, args: Record<string, any>, meta: any): Promise<boolean> {
   const taskId = meta?.taskId ?? env?.id;
@@ -525,21 +261,12 @@ async function deliverToolResult(env: any, toolId: string, args: Record<string, 
   const bobTool = getBobTool(taskId, toolId);
   if (!toolUiResourceUri(bobTool?.getDefinition?.())) { return false; }
 
-  const send = (params: { content: unknown[]; structuredContent?: unknown }) => {
-    const app = activeApps.get(key);
-    if (app?.viewReady) {
-      postToBridge(app, { __bobPtBridge: true, kind: 'command', cmd: 'tool-result', params });
-    } else {
-      pendingResults.set(key, params);
-    }
-  };
-
   // Preferred: the raw MCP result (structuredContent and _meta intact).
   // A cancelled call never reaches the MCP server, so there is no raw result.
   const raw = takeRawFor(bobTool, args);
   if (raw) {
     logger.log(`MCP Apps: raw tool result for ${key}: structuredContent ${raw.structuredContent !== undefined ? 'present' : 'absent'}`);
-    send(rawToParams(raw));
+    relay.deliverResult(key, rawToParams(raw));
     return false;
   }
 
@@ -569,7 +296,7 @@ async function deliverToolResult(env: any, toolId: string, args: Record<string, 
     `text=${safeJson(text, 300)}`,
   );
 
-  send({
+  relay.deliverResult(key, {
     content: [{ type: 'text', text }],
     ...(structuredContent !== undefined && { structuredContent }),
   });
@@ -580,16 +307,6 @@ function takeRawFor(tool: any, args: unknown): any {
   const server = tool?.serverName ?? tool?.mcpInfo?.serverName;
   const name = tool?.toolName ?? tool?.mcpInfo?.toolName;
   return server && name ? takeRawResult(server, name, args) : undefined;
-}
-
-function rawToParams(raw: any): { content: unknown[]; structuredContent?: unknown } {
-  const { content, structuredContent, _meta, isError } = raw;
-  return {
-    content: Array.isArray(content) ? content : [],
-    ...(structuredContent !== undefined && { structuredContent }),
-    ...(_meta !== undefined && { _meta }),
-    ...(isError && { isError }),
-  };
 }
 
 /**
@@ -672,9 +389,10 @@ async function callToolForJson(tool: any, env: any, parameters: Record<string, a
  * live MCP tool instance (inherits Bob's restart + elicitation handling).
  * Enforces the spec's `visibility: ["app"]` rule.
  */
-async function proxyToolCall(app: McpApp, toolName: string, args: Record<string, any>): Promise<any> {
+async function proxyToolCall(app: McpAppRecord, toolName: string, args: Record<string, any>): Promise<any> {
+  const host = app.host as IdeAppHost;
   const tm = getTaskManager();
-  const cm = tm ? findTaskChatManager(tm, app.taskId) : null;
+  const cm = tm ? findTaskChatManager(tm, host.taskId) : null;
   const tools = cm?.currentTask?.getTools?.() ?? [];
   const tool = tools.find((t: any) =>
     t?.definer === 'mcp' &&
@@ -692,7 +410,7 @@ async function proxyToolCall(app: McpApp, toolName: string, args: Record<string,
   let fullOutput: string | undefined;
   let isError = false;
   await tool.call({
-    env: app.env,
+    env: host.env,
     parameters: args,
     pushResult: (t: string) => { text ??= t; },
     pushError: (t: string) => { isError = true; text ??= t; },
@@ -720,10 +438,11 @@ async function proxyToolCall(app: McpApp, toolName: string, args: Record<string,
  * Best-effort delivery of a View message into the task's conversation
  * (spec `ui/message`). Returns false when the chat manager is not reachable.
  */
-function trySendToChat(app: McpApp, text: string): boolean {
+function trySendToChat(app: McpAppRecord, text: string): boolean {
   try {
+    const host = app.host as IdeAppHost;
     const tm = getTaskManager();
-    const cm = tm ? findTaskChatManager(tm, app.taskId) : null;
+    const cm = tm ? findTaskChatManager(tm, host.taskId) : null;
     if (!cm?.handleInputMessage) { return false; }
     cm.handleInputMessage(text, cm.currentTask);
     return true;

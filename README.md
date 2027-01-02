@@ -19,6 +19,7 @@ PowerToys for Bob is an IBM Bob extension that **supercharges your development w
 - **Multi-Root Workspace Support**: All built-in tools work on every workspace folder — no prompts, no reliance on "outside workspace" flags — plus cross-folder search tools
 - **Video Analysis**: Extract and analyze frames from video files - ask Bob to inspect recordings, screen captures, or debug videos
 - **MCP Apps (experimental)**: render interactive `ui://` app views from MCP servers in a side panel - Bob discards them natively
+- **Bob Desktop Injection (experimental)**: load PowerToys features into the Bob Desktop app, which has no extension host of its own
 - **Open Task in New Window**: Detach Bob's chat panel to a separate OS window so you can move it to another monitor
 - **Restore Last Task**: Bob automatically reopens the task you were working on when you restart the application
 
@@ -36,6 +37,7 @@ Access via: Bob Settings > Extensions > PowerToys for Bob
 | `bob-powertoys.tools.video.enabled` | `true` | Video analysis tools |
 | `bob-powertoys.tools.extensions.enabled` | `true` | `list_extensions` tool |
 | `bob-powertoys.mcpApps.enabled` | `false` | Experimental MCP Apps host: `ui://` views from MCP servers open in a side panel |
+| `bob-powertoys.desktop.enabled` | `false` | Experimental Bob Desktop injection: PowerToys loads into the application's main process, where Bob Desktop runs. Requires restarting Bob to take effect |
 
 ## Usage
 

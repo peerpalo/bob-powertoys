@@ -21,7 +21,8 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as os from 'os';
 import { existsSync } from 'fs';
-import { getTaskManager, findTaskChatManager, normaliseWorkspacePath, paramsToSchema, resolveOpenFilePath, isMultiRoot, logger } from '../utils.js';
+import { getTaskManager, findTaskChatManager, normaliseWorkspacePath, paramsToSchema, resolveOpenFilePath, isMultiRoot } from '../utils.js';
+import { logger } from '../logger.js';
 
 /** Return all workspace folder roots as { name, uri, fsPath, index } objects. */
 function getWorkspaceFolders() {

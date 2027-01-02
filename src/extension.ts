@@ -12,7 +12,9 @@ import { registerDebugAdapterTracker } from './debugAdapter.js';
 import { registerMcpApps, mcpAppsEnabled } from './mcp/apps.js';
 import { installMcpShare } from './mcp/share.js';
 import { installMcpCapture } from './mcp/rawResults.js';
-import { registerTaskManager, forceFirstParty, logger, isAreaEnabled } from './utils.js';
+import { injectDesktopLoader } from './desktop/injector.js';
+import { registerTaskManager, forceFirstParty, isAreaEnabled, desktopEnabled } from './utils.js';
+import { logger } from './logger.js';
 import { registerTaskCommands, registerTaskPersistence, restoreTasks } from './taskManager.js';
 import { BOB_EXTENSION_ID, EXTENSION_ID, EXTENSION_DISPLAY_NAME, SHOW_STATUS_COMMAND, RELOAD_COMMAND } from './consts.js';
 
@@ -58,6 +60,14 @@ export function activate(context: vscode.ExtensionContext) {
   // MCP Apps host can give Views the real result. Only needed when the MCP Apps host is enabled, and
   // it is installed once at activation, so enabling the setting needs a window reload.
   if (mcpAppsEnabled()) { installMcpCapture(); }
+
+  // Deliver the desktop loader into the app's main process — the process Bob Desktop's
+  // harness runs in (embedded). Same settings file as everything else (User/settings.json,
+  // bob-powertoys.inference.*), no new commands, no vendor file changes; failures are
+  // logged, never fatal. See src/desktop/injector.ts. Experimental — and toggling the
+  // setting needs a Bob restart: the injection happens once at activation, and an
+  // already-injected loader stays in the main process until the app exits.
+  if (desktopEnabled()) { injectDesktopLoader(context); }
 
   // One-time wipe of stale globalState from older versions. Fire-and-forget, but it starts here so it
   // runs before restoreTasks() reads that state.

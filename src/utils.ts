@@ -3,13 +3,8 @@
  */
 
 import { LOG_PREFIX } from './consts.js';
+import { logger } from './logger.js';
 export * from './consts.js';
-
-export const logger = {
-  log:   (msg: string, ...args: unknown[]) => console.log(`${LOG_PREFIX} ${msg}`, ...args),
-  warn:  (msg: string, ...args: unknown[]) => console.warn(`${LOG_PREFIX} ${msg}`, ...args),
-  error: (msg: string, ...args: unknown[]) => console.error(`${LOG_PREFIX} ${msg}`, ...args),
-};
 
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -26,6 +21,17 @@ export function isAreaEnabled(area: string): boolean {
 /** True when the workspace has more than one root folder. */
 export function isMultiRoot(): boolean {
   return (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
+}
+
+/**
+ * True when the desktop injection is enabled (bob-powertoys.desktop.enabled,
+ * default false). Read once at activation and gated in extension.ts: the
+ * injection happens at activation, and an already-injected loader stays in
+ * the main process until the app exits — so toggling the setting needs a
+ * Bob restart to take effect.
+ */
+export function desktopEnabled(): boolean {
+  return vscode.workspace.getConfiguration('bob-powertoys').get<boolean>('desktop.enabled', false);
 }
 
 // Cached taskManager instance - populated once by initTaskManager(), reused everywhere.
