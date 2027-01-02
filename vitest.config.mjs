@@ -14,5 +14,14 @@ export default defineConfig({
     typecheck: {
       tsconfig: './tsconfig.test.json',
     },
+    coverage: {
+      provider: 'v8',
+      // Count never-imported files too (matches SonarQube's view of the tree)
+      all: true,
+      include: ['src/**'],
+      exclude: ['src/desktop/electron.d.ts'],
+      reporter: ['text', 'lcov'],
+      reportsDirectory: 'coverage',
+    },
   },
 });

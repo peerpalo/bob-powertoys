@@ -5,7 +5,7 @@ import {
   ListTerminalsTool,
   GetTerminalOutputTool,
   SearchTerminalOutputTool,
-} from '../src/tools/terminalConsole.js';
+} from '../../src/tools/terminalConsole.js';
 
 // ─── Bootstrap ────────────────────────────────────────────────────────────────
 // Capture the shell-execution handler once at module load so tests can drive it

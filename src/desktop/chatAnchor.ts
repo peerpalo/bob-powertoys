@@ -237,8 +237,14 @@ function start(api: DesktopApi): void {
       try {
         const style = window.getComputedStyle(e);
         if (style.overflowY === 'auto' || style.overflowY === 'scroll') {
-          if (!scroll || e.clientWidth > scroll.clientWidth) { scroll = e; }
-          if (!wrapper && e.parentElement === scroll) { wrapper = e; }
+          if (!scroll) {
+            scroll = e;
+          } else if (e.clientWidth > scroll.clientWidth) {
+            // A bigger scroller above: the previous (deeper) scroller is the
+            // message-list wrapper when it is this scroller's direct child.
+            if (!wrapper && scroll.parentElement === e) { wrapper = scroll; }
+            scroll = e;
+          }
         }
       } catch { /* detached */ }
     }

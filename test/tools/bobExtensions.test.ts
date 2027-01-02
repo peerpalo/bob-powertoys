@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import * as vscode from 'vscode';
-import { ListExtensionsTool } from '../src/tools/bobExtensions.js';
+import { ListExtensionsTool } from '../../src/tools/bobExtensions.js';
 
 // Helper: build a minimal fake extension object.
 function makeExt(overrides: {

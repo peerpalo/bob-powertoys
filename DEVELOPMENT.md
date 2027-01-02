@@ -21,6 +21,7 @@ bob-powertoys/
 │   │   └── appBridge.ts          # Browser bundle for the app panels: official AppBridge + relay (built to out/mcp/appBridge.js)
 │   ├── desktop/                  # Bob Desktop injection (see "Bob Desktop injection")
 │   │   ├── desktop.ts            # The desktop bundle entry (out/desktop.js): dispatches ONE file into THREE roles
+│   │   ├── role.ts               # Pure role detection for desktop.ts (anchor/loader/preload/inert) — unit-tested
 │   │   ├── injector.ts           # Extension-host side: find the main process, open its inspector, load the bundle
 │   │   ├── processTree.ts        # Cross-platform process table + main-process discovery (ps / PowerShell)
 │   │   ├── loader.ts             # Main-process role: composition root running INSIDE the main process
@@ -63,8 +64,10 @@ bob-powertoys/
 npm install
 ```
 
-### Build
+### Test & Build
 ```bash
+npm run test             # run the test suite
+npm run test:coverage    # test suite + coverage (v8 provider)
 npm run compile          # one-shot build
 npm run typecheck        # type-check without emitting
 npm run lint             # lint src/
@@ -108,6 +111,53 @@ Desktop-side features log to `~/.bob/powertoys/desktop.log` (the main process ha
 ```
 
 Verbose diagnostics: `logger.debug(...)` records are dropped by default — start Bob with `BOB_POWERTOYS_LOG_LEVEL=debug` in the environment to see them (in both processes; `warn`/`error` raise the minimum and silence the chatty levels).
+
+---
+
+## Unit Tests and Coverage
+
+The suite runs on [vitest](https://vitest.dev) with the v8 coverage provider.
+
+### Layout and mocks
+
+Tests mirror the source tree: `test/<dir>/<module>.test.ts` tests `src/<dir>/<module>.ts` (e.g. `test/mcp/appRelay.test.ts` → `src/mcp/appRelay.ts`). Two hand-rolled mocks in `test/__mocks__/` are aliased onto the bare module ids in `vitest.config.mjs`, so source files import them transparently:
+
+- **`vscode.ts`** — the API surface the extension host uses. Tests steer it through:
+  - `mockConfig` (a plain record backing `workspace.getConfiguration().get()`),
+  - `extensions.__installed` (fake extensions for `getExtension()` — the tests install a fake `IBM.bob-code`),
+  - `__records` (created webview panels, commands, status bar items, information messages — panels expose `__msgListeners`/`__posted` to simulate the bridge),
+  - the global `__bobPtTestMessageAnswer` (what `showInformationMessage` resolves to).
+- **`electron.ts`** — a functional harness for the desktop host: `BrowserWindow`/`WebContentsView` own recording webContents (`__sent`, `__loadedUrl`, `__executedSources`), `ipcMain.on` and `protocol.handle` capture their handlers in `__records` for direct invocation, `webContents.getAllWebContents()` returns everything created so far, and `__makeWebContents(extra)` builds custom ones (e.g. a fake chat renderer). The globals `__bobPtTestUserData` (a directory whose `User/settings.json` the settings reader picks up) and `__bobPtTestDialogResponse` (the `dialog.showMessageBox` answer) survive `vi.resetModules()`.
+
+### Running
+
+```bash
+npm test                # whole suite
+npm run test:watch      # watch mode
+npm run test:coverage   # suite + coverage (text report + coverage/lcov.info)
+```
+
+### Coverage
+
+- Provider `v8` with `all: true` — files never imported by any test still appear in the report, and `.d.ts` files are excluded.
+- Reporters: `text` for the terminal, `lcov` into `coverage/lcov.info`.
+- Target: **New Code (required ≥ 80%)** — code touched by a change must hold that bar; new files from their first line.
+
+### Conventions
+
+- **One test file per source file.** When a module grows a new concern, extend its test file instead of starting an unmoored one.
+- **Module-private state** (`_cachedTaskManager`, relay registries, …): re-import a fresh instance with `vi.resetModules()` + dynamic `import()` — see `freshUtils()` in `test/utils.test.ts` and the `fresh()` helpers in the host tests. Configure mocks *after* the reset, through the same dynamic import the module under test uses, so both share the fresh instance.
+- **Time-dependent paths** (retry loops, watchdogs, inspector waits): `vi.useFakeTimers()` + `await vi.advanceTimersByTimeAsync(ms)` — see `test/desktop/injector.test.ts` and the chat-watchdog test in `test/desktop/mcpApps.test.ts`.
+- **Fire-and-forget async flows** (hooks that kick off work without awaiting it): assert with `vi.waitFor(() => expect(...))`.
+- **Browser-role code** (`chatAnchor.ts`, `appBridge.ts`): the pragma `// @vitest-environment happy-dom` at the top of the test file. happy-dom's `getComputedStyle` does not reflect inline styles and its rects are all-zero — mock `window.getComputedStyle` and install per-element `getBoundingClientRect` overrides; a synchronous `requestAnimationFrame` stub makes rect reports deterministic. Full examples: `test/desktop/chatAnchor.test.ts`, `test/mcp/appBridge.test.ts`.
+- **The client hook** (`src/mcp/clientHook.ts`): installed by `installDesktopMcpApps()`; tests trigger it by creating `{ serversByKey: new Map(), scopeRoot, client: undefined }`, assigning `startupComplete = true` (hooks the registry) and then `client = fakeClient` (fires the listeners). The `'client' in this` check requires the property to *exist* — declare it as `undefined`.
+- **Assertions on log lines**: the logger mirrors to `console.log/warn/error` — spy on the console method and match with `expect(spy.mock.calls.some(c => String(c[0]).includes('…'))).toBe(true)` (the `logged()` helpers in the test files).
+
+### What is deliberately not unit-tested
+
+- `src/desktop/desktop.ts` — the dispatcher's three role `require()`s only resolve inside the esbuild bundle; the role *decision* lives in `src/desktop/role.ts` (100%, see `test/desktop/role.test.ts`).
+- `src/desktop/electron.d.ts` — ambient types.
+- The real WebSocket/inspector and process-table plumbing — `injector.ts`'s tests fake `fetch`/`WebSocket`/`processTree` and drive the CDP protocol shape instead.
 
 ---
 
@@ -721,7 +771,7 @@ The loader role is a **composition root only**: activate the desktop features, s
 
 Injection happens at extension activation, which is inherently after application startup. Opening the desktop from a running IDE guarantees the bundle is in place before the desktop boots; the "open desktop first" startup mode may boot the desktop before any extension activates, in which case injection lands when the first IDE window opens — features with late-binding hooks pick up from that moment, while features whose targets capture references at construction time need the bundle in place before the desktop creates them. A desktop-only session that never opens an IDE window stays completely stock (documented gap). A closely-related race affects the MCP Apps host specifically — see "The MCP race" under [MCP Apps host](#mcp-apps-host-experimental).
 
-Tests: [`test/desktop/desktop.test.ts`](test/desktop/desktop.test.ts) — settings parsing, process-table parsing, candidate selection, injector expressions.
+Tests: [`test/desktop/settings.test.ts`](test/desktop/settings.test.ts), [`test/desktop/processTree.test.ts`](test/desktop/processTree.test.ts), [`test/desktop/injector.test.ts`](test/desktop/injector.test.ts) — settings parsing, process-table parsing, candidate selection, injector expressions.
 
 ### MCP session sharing
 
@@ -748,7 +798,7 @@ MCP share: "carbon-mcp" in C:\src\b reuses the session started by C:\src\a (2 ro
 - Elicitation requests go through the first root's handler.
 - Depends on Bob internals (registry shape, the `startupComplete` then `client` assignment order, `MCPClient.createSession/getServerConfig/sessions/activeSessions`). If the hook fails, Bob falls back to one session per root.
 - **Activation order is the weak point.** Bob activates on `onStartupFinished` and starts MCP inside its own `activate()`. `installMcpShare()` only helps if our extension has activated first, and VS Code gives no ordering guarantee between two extensions on the same event. `activationEvents` lists `workspaceContains:**` (fires when a non-empty workspace opens, before `onStartupFinished`) plus `onStartupFinished` as a fallback. Verified on a multi-root workspace: only one `starts a new session` line per server. That is an observation, not a guarantee. If several `starts a new session` lines ever appear for the same server, we lost the race.
-- Tests: [`test/mcpShare.test.ts`](test/mcpShare.test.ts).
+- Tests: [`test/mcp/share.test.ts`](test/mcp/share.test.ts).
 
 ### MCP Apps host (experimental)
 
@@ -1050,7 +1100,7 @@ Both wraps are generic (they resolve `this.id` at call time), so one prototype w
 
 #### Decision logic
 
-The pure functions `shouldStripFilePathUsage(params, args, env, folders)`, `resolveLikeBob()`, `isInsideDir()` and `rewriteSecondaryRelativePath()` are exported for testability (see [`test/workspace-sandbox.test.ts`](test/workspace-sandbox.test.ts)):
+The pure functions `shouldStripFilePathUsage(params, args, env, folders)`, `resolveLikeBob()`, `isInsideDir()` and `rewriteSecondaryRelativePath()` are exported for testability (see [`test/tools/workspace-sandbox.test.ts`](test/tools/workspace-sandbox.test.ts)):
 
 - Paths resolve exactly like Bob's `vs()`: a leading `~` expands to the home directory, then `path.resolve(env.workspace, value)`.
 - The strip only fires when **every** provided `filePath` value is inside a workspace folder; any genuinely-outside value keeps the whole call native.
@@ -1067,7 +1117,7 @@ All wraps check `isMultiRoot()` **at call time**, so adding a folder takes effec
 - Mode `fileRegex` restrictions and the `isBobHomeWrite` flag are driven by the same `filePath`-tagged values; while a strip is active for a call, those checks see no paths. Home-write is protected explicitly (see above); mode file-regex restrictions are skipped for in-workspace secondary-folder paths (niche, accepted).
 - Depends on Bob internals: `recordToolCallArguments` on the Task prototype, class-method `getParameters` on the built-in tools, `env.id` being the task id. If the shapes change, the wraps are never installed (or become pass-through) and Bob falls back to its native single-root behavior — logged as a warning.
 
-The install path is covered by [`test/workspace-gating.test.ts`](test/workspace-gating.test.ts), which drives the captured `onTurnStart` callback against fake task/tool classes and verifies both the strip (active) and the pass-through (area off).
+The install path is covered by [`test/tools/workspace-gating.test.ts`](test/tools/workspace-gating.test.ts), which drives the captured `onTurnStart` callback against fake task/tool classes and verifies both the strip (active) and the pass-through (area off).
 
 ### Last-Task Persistence
 
