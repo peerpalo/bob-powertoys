@@ -145,8 +145,8 @@
   "devDependencies": {
     "@types/node": "^24.19.5",
     "@types/vscode": "^1.110.0",
-    "@typescript-eslint/eslint-plugin": "^8.76.0",
-    "@typescript-eslint/parser": "^8.76.0",
+    "@typescript-eslint/eslint-plugin": "^8.77.0",
+    "@typescript-eslint/parser": "^8.77.0",
     "@vitest/coverage-v8": "^5.1.2",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
@@ -161,7 +161,7 @@
   "overrides": {
     "@azure/msal-node": "^7.2.5",
     "cross-spawn": "^7.1.2",
-    "minimatch": "^11.0.20",
+    "minimatch": "^11.0.25",
     "qs": "^6.17.2",
     "semver": "^7.8.6"
   },
